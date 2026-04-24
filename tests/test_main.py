@@ -198,6 +198,46 @@ class TestRunHappyPath:
         assert data["verification_stats"]["confirmed"] == 1
 
 
+class TestRunClaudeCliProvider:
+    def test_provider_claude_cli_is_wired_into_pipeline(self, tmp_path):
+        """--provider claude_cli가 config.llm.provider까지 전달되고, 모킹된 프로바이더로 전체 흐름이 성공해야 한다."""
+        proj = tmp_path / "proj"
+        proj.mkdir()
+        (proj / "mystery.xyz").write_bytes(b"?\n")
+
+        out = tmp_path / "out"
+        cfg_path = Path(__file__).resolve().parent.parent / "config_default.yaml"
+        args = build_parser().parse_args([
+            str(proj), "-c", str(cfg_path), "-o", str(out),
+            "--provider", "claude_cli",
+        ])
+
+        # create_provider로 들어오는 config가 provider=claude_cli인지 단언
+        fake_provider = MagicMock()
+        fake_provider.provider_name = "claude_cli"
+        fake_provider.model_name = "claude-sonnet-4-5"
+        fake_provider.chat.return_value = json.dumps([
+            {"path": "mystery.xyz", "category": "Config",
+             "confidence": "high", "reason": "test"},
+        ])
+
+        received_configs: list = []
+        def capture_factory(llm_config):
+            received_configs.append(llm_config)
+            return fake_provider
+
+        with patch("main.create_provider", side_effect=capture_factory):
+            code = run(args)
+        assert code == 0
+        assert len(received_configs) == 1
+        assert received_configs[0].provider == "claude_cli"
+        assert received_configs[0].model == "claude-sonnet-4-5"
+
+        data = json.loads((out / "classification-result.json").read_text(encoding="utf-8"))
+        assert data["llm_provider"]["provider"] == "claude_cli"
+        assert data["llm_provider"]["model"] == "claude-sonnet-4-5"
+
+
 class TestMainEntryPoint:
     def test_main_init_config_returns_0(self, tmp_path, monkeypatch):
         monkeypatch.chdir(tmp_path)

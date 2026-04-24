@@ -2,6 +2,11 @@ pyyaml>=6.0
 requests>=2.28.0
 
 # 프로바이더별 SDK (사용하는 것만 설치)
-# pip install anthropic
-# pip install openai
-# pip install google-generativeai
+# pip install anthropic                 # anthropic 프로바이더 (API 종량제)
+# pip install openai                    # openai 프로바이더 (API 종량제)
+# pip install google-generativeai       # gemini 프로바이더 (API 종량제)
+#
+# claude_cli 프로바이더 (Claude Max/Pro 구독 요금제 재사용):
+#   npm install -g @anthropic-ai/claude-code   # Node.js CLI 설치
+#   claude login                               # 구독 OAuth 로그인 (한 번)
+#   # CI 환경에서는 `claude setup-token` 후 CLAUDE_CODE_OAUTH_TOKEN 환경변수 주입

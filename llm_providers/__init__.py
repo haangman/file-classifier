@@ -10,18 +10,20 @@ from .base import BaseLLMProvider, LLMAPIError
 
 
 PROVIDER_REGISTRY: dict[str, str] = {
-    "anthropic": "llm_providers.anthropic_provider.AnthropicProvider",
-    "openai":    "llm_providers.openai_provider.OpenAIProvider",
-    "gemini":    "llm_providers.gemini_provider.GeminiProvider",
-    "ollama":    "llm_providers.ollama_provider.OllamaProvider",
+    "anthropic":  "llm_providers.anthropic_provider.AnthropicProvider",
+    "openai":     "llm_providers.openai_provider.OpenAIProvider",
+    "gemini":     "llm_providers.gemini_provider.GeminiProvider",
+    "ollama":     "llm_providers.ollama_provider.OllamaProvider",
+    "claude_cli": "llm_providers.claude_cli_provider.ClaudeCliProvider",
 }
 
 
 _SDK_INSTALL_HINTS: dict[str, str] = {
-    "anthropic": "pip install anthropic",
-    "openai":    "pip install openai",
-    "gemini":    "pip install google-generativeai",
-    "ollama":    "pip install requests",  # requests는 이미 필수 의존성이지만 안전하게
+    "anthropic":  "pip install anthropic",
+    "openai":     "pip install openai",
+    "gemini":     "pip install google-generativeai",
+    "ollama":     "pip install requests",  # requests는 이미 필수 의존성이지만 안전하게
+    "claude_cli": "npm install -g @anthropic-ai/claude-code  # 이후 `claude login`",
 }
 
 

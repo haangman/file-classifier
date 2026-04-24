@@ -17,9 +17,9 @@ from models import LLMProviderConfig
 
 
 class TestRegistry:
-    def test_list_providers_has_all_four(self):
+    def test_list_providers_has_all_five(self):
         providers = set(list_providers())
-        assert providers == {"anthropic", "openai", "gemini", "ollama"}
+        assert providers == {"anthropic", "openai", "gemini", "ollama", "claude_cli"}
 
     def test_unknown_provider_raises_with_valid_list(self):
         cfg = LLMProviderConfig(

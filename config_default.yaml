@@ -40,6 +40,14 @@ llm:
       base_url: "http://localhost:11434"
       batch_size: 10
       retry_batch_size: 5
+    claude_cli:
+      # 구독 요금제 (Max/Pro) 기반 Claude Code CLI 호출.
+      # 사전 요구: npm install -g @anthropic-ai/claude-code && claude login
+      # API 키 불필요 — OAuth 구독 세션을 재사용한다.
+      model: "claude-sonnet-4-5"
+      api_key_env: null
+      batch_size: 20              # CLI 프로세스 기동 오버헤드 고려하여 조금 크게
+      retry_batch_size: 10
 
 # -----------------------------------------------------------------------------
 # 파일 수집 설정
