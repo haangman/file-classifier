@@ -1,0 +1,119 @@
+# 파일 자동 분류기 (File Classifier)
+
+소프트웨어 프로젝트의 모든 파일을 9개 카테고리로 자동 분류하고 HTML/JSON 레포트를 생성하는 Python CLI 도구.
+
+## 카테고리
+
+| 카테고리 | 설명 |
+|---------|------|
+| **Source** | 자체 개발 소스코드 (자동 생성 코드 포함) |
+| **Vendor** | 외부 의존성 (서드파티 라이브러리·프레임워크) |
+| **Build** | 빌드 설정·스크립트 (산출물은 Others) |
+| **Config** | 도구·환경 설정 (린터, Git, 에디터 등) |
+| **Infra** | 인프라·배포 (CI/CD, 컨테이너, IaC) |
+| **Test** | 자체 테스트 코드 |
+| **Asset** | 이미지·폰트·번역 파일·정적 데이터 |
+| **Doc** | 문서 (README, API 문서 등) |
+| **Others** | 그 외 (IDE 설정, 로그, 락 파일, 라이선스) |
+
+## 동작 방식
+
+```
+파일 수집 → 룰 기반 1차 분류 (high/medium/unmatched 3-way)
+         → LLM 검증 (medium만) → LLM 분류 (unmatched)
+         → 재시도 → 레포트
+```
+
+- **파일명/확장자/파일명 패턴 매칭** → `high` 확신, 분류 확정
+- **경로 패턴 매칭** → `medium` 확신, LLM이 재확인 (오분류 방지)
+- **미매칭** → LLM이 분류. `low`면 확장 프리뷰로 재시도, 그래도 실패하면 `Others`+`needs-review` 태그
+
+## 설치
+
+Python 3.10 이상 필요.
+
+```bash
+pip install -r requirements.txt
+
+# 사용할 프로바이더의 SDK만 추가로 설치:
+pip install anthropic          # Anthropic Claude
+pip install openai             # OpenAI GPT / Azure OpenAI
+pip install google-generativeai  # Google Gemini
+# Ollama는 requests만 쓰므로 추가 설치 불필요
+```
+
+API 키는 환경변수로 설정:
+
+```bash
+export ANTHROPIC_API_KEY=...
+export OPENAI_API_KEY=...
+export GEMINI_API_KEY=...
+```
+
+## 사용법
+
+```bash
+# 1. 기본 설정 파일 생성 (CWD에 file-classifier.yaml)
+python main.py --init-config
+
+# 2. 프로젝트 분류
+python main.py /path/to/project
+
+# 주요 옵션
+python main.py /path/to/project --skip-verify      # LLM 검증 건너뛰기 (비용 절감)
+python main.py /path/to/project --skip-llm         # 룰 기반만 (오프라인)
+python main.py /path/to/project --provider ollama  # 로컬 Ollama 사용
+python main.py /path/to/project --verbose          # 배치별 상세 정보
+python main.py /path/to/project -c ./custom.yaml   # 커스텀 설정
+python main.py /path/to/project -o ./my-report     # 출력 디렉토리 지정
+```
+
+설정 파일 탐색 순서: `CWD/file-classifier.yaml` → `CWD/file-classifier.yml` → 프로그램 디렉토리의 `config_default.yaml`.
+
+## 출력
+
+기본 출력 디렉토리는 `./classification-output/`:
+
+- `classification-result.json` — 전체 원본 데이터 (파일별 카테고리, 방법, 사유, 태그)
+- `classification-report.html` — 시각화된 레포트 (카테고리 막대, 검증 결과, 파일 목록)
+- `classification-debug.log` — 분류 판단 전체 로그 (회전 파일)
+
+## 프로바이더 추가
+
+1. `llm_providers/<name>_provider.py` 작성 — `BaseLLMProvider` 상속, `chat()` + `provider_name` 구현.
+2. `llm_providers/__init__.py`의 `PROVIDER_REGISTRY`에 등록.
+3. `config_default.yaml`의 `llm.provider_defaults`에 기본값 추가.
+
+다른 모듈 수정 불필요.
+
+## 개발
+
+```bash
+pytest                                           # 전체 테스트
+pytest tests/test_rule_classifier.py             # 모듈 단위
+pytest tests/test_rule_classifier.py::TestMatchOrder::test_filename_exact_match_is_high
+pytest -k "exclude_extensions"                   # 키워드 필터
+pytest -v                                        # 상세 출력
+```
+
+설계 문서는 [`plan.md`](plan.md), Claude Code 작업 가이드는 [`CLAUDE.md`](CLAUDE.md) 참고.
+
+## 디렉토리 구조
+
+```
+.
+├── main.py                    CLI 엔트리포인트
+├── config_loader.py           YAML 로더 + 검증
+├── config_default.yaml        기본 설정 템플릿
+├── collector.py               파일 메타데이터 수집
+├── rule_classifier.py         룰 기반 1차 분류기
+├── llm_classifier.py          LLM 검증 + 분류
+├── llm_providers/             프로바이더 어댑터
+├── progress.py                실시간 진행 상황 (stdout)
+├── logger.py                  로깅 (stderr + 파일)
+├── reporter.py                HTML/JSON 레포트
+├── models.py                  데이터 모델
+├── tests/                     pytest 테스트
+├── requirements.txt
+└── plan.md                    설계 문서 (SSOT)
+```
