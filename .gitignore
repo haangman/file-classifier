@@ -1,0 +1,40 @@
+# Claude Code 로컬 설정 (사용자별 권한 오버라이드)
+.claude/settings.local.json
+
+# 분류기 출력 디렉토리 (plan.md §14)
+classification-output/
+
+# 환경변수 (API 키 포함 가능)
+.env
+.env.local
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+
+# 가상환경
+.venv/
+venv/
+env/
+
+# 테스트/타입 체크 캐시
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# 에디터/IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
