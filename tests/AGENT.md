@@ -1,6 +1,6 @@
 # AGENT.md (tests/)
 
-pytest 테스트 모음. 총 **174개 테스트**가 프로젝트 전 모듈을 커버한다. LLM 관련 테스트는 모두 모킹으로 네트워크 호출 없이 실행.
+pytest 테스트 모음. 총 **193개 테스트**가 프로젝트 전 모듈을 커버한다 (이 폴더 149 + `llm_providers/` 44). LLM 관련 테스트는 모두 모킹으로 네트워크 호출 없이 실행. Claude CLI 테스트도 `subprocess.run`·`shutil.which` 모킹으로 CLI 설치 없이 통과.
 
 ## 공통 규약
 
@@ -15,7 +15,7 @@ pytest 테스트 모음. 총 **174개 테스트**가 프로젝트 전 모듈을 
 ## 테스트 실행
 
 ```bash
-pytest                                        # 전체 (174개)
+pytest                                        # 전체 (193개)
 pytest -v                                     # 상세 출력
 pytest tests/test_rule_classifier.py          # 모듈 단위
 pytest tests/test_rule_classifier.py::TestMatchOrder   # 클래스 단위
@@ -36,10 +36,10 @@ pytest --collect-only                         # 테스트 트리만 출력
 | [`test_rule_classifier.py`](#test_rule_classifierpy) | `rule_classifier.py` | 16 |
 | [`test_llm_classifier.py`](#test_llm_classifierpy) | `llm_classifier.py` | 31 |
 | [`test_reporter.py`](#test_reporterpy) | `reporter.py` | 14 |
-| [`test_main.py`](#test_mainpy) | `main.py` | 14 |
+| [`test_main.py`](#test_mainpy) | `main.py` | 15 |
 | [`__init__.py`](#__init__py) | (빈 파일) | — |
 
-프로바이더별 테스트는 [`tests/llm_providers/AGENT.md`](llm_providers/AGENT.md) 참고 (26개).
+프로바이더별 테스트는 [`tests/llm_providers/AGENT.md`](llm_providers/AGENT.md) 참고 (44개).
 
 ---
 
@@ -195,6 +195,7 @@ CLI 엔트리포인트의 파싱, 오케스트레이션, 에러 처리.
 | `TestRunSkipLlm` | **`--skip-llm`**: 프로바이더 생성 없이 레포트 생성 / verification_stats=None / medium은 그대로 확정 / unclassified는 Others |
 | `TestRunSkipVerify` | **`--skip-verify`**: medium은 유지, unclassified는 LLM 분류 실행 |
 | `TestRunHappyPath` | **전 단계 엔드투엔드**: 검증 + 분류 모두 호출, verification_stats 포함 |
+| `TestRunClaudeCliProvider` | **구독 프로바이더 연결**: `--provider claude_cli`가 `create_provider`에 전달된 `config.llm.provider == "claude_cli"`, 리포트에도 기록 |
 | `TestMainEntryPoint` | `main(["--init-config"])` → 0 / 인자 없음 → 1 |
 | `TestEnsureUtf8Streams` | **Windows cp949 대응**: 비-UTF8 스트림 재구성 / 이미 UTF-8이면 no-op / `reconfigure` 없는 스트림(StringIO)도 허용 |
 

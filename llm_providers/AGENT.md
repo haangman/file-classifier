@@ -1,12 +1,13 @@
 # AGENT.md (llm_providers/)
 
-LLM 프로바이더 어댑터 계층. `BaseLLMProvider` 인터페이스 하나로 4개 SDK를 통합한다.
+LLM 프로바이더 어댑터 계층. `BaseLLMProvider` 인터페이스 하나로 5개 실행 경로(4개 Python SDK + 1개 CLI subprocess)를 통합한다.
 
 ## 설계 원칙 (CLAUDE.md §3)
 
 - **SDK 격리**: 프로바이더별 SDK는 이 디렉토리 밖으로 누출되지 않아야 한다. `llm_classifier.py`는 `BaseLLMProvider`·`LLMAPIError`만 본다.
 - **3-파일 추가 규약**: 새 프로바이더는 이 디렉토리에 `<name>_provider.py` 추가 + `__init__.py`의 `PROVIDER_REGISTRY` 등록 + `config_default.yaml`의 `llm.provider_defaults`에 기본값 추가, 이 셋만으로 가능해야 한다.
-- **통합 예외**: SDK별 예외(anthropic.APIError, openai.OpenAIError, requests.HTTPError 등)는 모두 `LLMAPIError`로 래핑하여 상위 계층이 한 가지 타입만 잡으면 된다.
+- **통합 예외**: SDK별 예외(anthropic.APIError, openai.OpenAIError, requests.HTTPError, subprocess.TimeoutExpired 등)는 모두 `LLMAPIError`로 래핑하여 상위 계층이 한 가지 타입만 잡으면 된다.
+- **두 가지 과금 모델**: API 종량제(anthropic/openai/gemini/ollama는 로컬 무료)와 구독 정액(`claude_cli`)을 같은 인터페이스로 사용 가능.
 
 ## 파일 목록
 
@@ -14,19 +15,21 @@ LLM 프로바이더 어댑터 계층. `BaseLLMProvider` 인터페이스 하나�
 |------|------|
 | [`base.py`](#basepy) | 추상 베이스 + 공통 예외 |
 | [`__init__.py`](#__init__py) | 프로바이더 팩토리·레지스트리 |
-| [`anthropic_provider.py`](#anthropic_providerpy) | Anthropic Claude |
+| [`anthropic_provider.py`](#anthropic_providerpy) | Anthropic Claude (API 종량제) |
 | [`openai_provider.py`](#openai_providerpy) | OpenAI GPT / Azure OpenAI |
 | [`gemini_provider.py`](#gemini_providerpy) | Google Gemini |
 | [`ollama_provider.py`](#ollama_providerpy) | 로컬 Ollama (SDK 없음) |
+| [`claude_cli_provider.py`](#claude_cli_providerpy) | Claude Code CLI (구독 요금제, subprocess) |
 
 프로바이더별 요약 비교:
 
-| 프로바이더 | SDK 필요 | system 전달 | JSON 강제 방법 | base_url 지원 |
-|------------|----------|-------------|----------------|----------------|
-| Anthropic | `anthropic` | `system` 파라미터(별도) | 프롬프트로 유도 | ✅ (Proxy·게이트웨이) |
-| OpenAI | `openai` | `messages[0].role=system` | `response_format={"type":"json_object"}` | ✅ (Azure OpenAI) |
-| Gemini | `google-generativeai` | `GenerativeModel(system_instruction=...)` | `response_mime_type="application/json"` | ❌ (SDK가 사용 안 함) |
-| Ollama | 없음(requests) | `messages[0].role=system` | `format: "json"` | ✅ (원격 Ollama) |
+| 프로바이더 | SDK 필요 | 과금 | system 전달 | JSON 강제 방법 | base_url 지원 |
+|------------|----------|------|-------------|----------------|----------------|
+| Anthropic | `anthropic` | API 종량제 | `system` 파라미터(별도) | 프롬프트로 유도 | ✅ (Proxy·게이트웨이) |
+| OpenAI | `openai` | API 종량제 | `messages[0].role=system` | `response_format={"type":"json_object"}` | ✅ (Azure OpenAI) |
+| Gemini | `google-generativeai` | API 종량제 | `GenerativeModel(system_instruction=...)` | `response_mime_type="application/json"` | ❌ (SDK가 사용 안 함) |
+| Ollama | 없음(requests) | 로컬(무료) | `messages[0].role=system` | `format: "json"` | ✅ (원격 Ollama) |
+| Claude CLI | 없음(subprocess) | **구독 Max/Pro** | `--system-prompt` | `--output-format json` | ❌ (CLI가 엔드포인트 관리) |
 
 ---
 
@@ -158,3 +161,52 @@ LLM 프로바이더 어댑터 계층. `BaseLLMProvider` 인터페이스 하나�
 - `provider_name` → `"ollama"`.
 
 **원격 Ollama**: `config.base_url`을 `http://remote-host:11434`로 지정하면 SSH 터널링·VPN 뒤의 Ollama 서버 사용 가능.
+
+---
+
+## `claude_cli_provider.py`
+
+**역할**: Claude Code CLI(Node.js) 어댑터. Anthropic API 종량제 **대신 Claude Max/Pro 구독 요금제**로 Claude를 호출한다. `claude login`으로 저장된 OAuth 세션을 재사용하므로 `ANTHROPIC_API_KEY` 불필요.
+
+**사전 요구**:
+- `npm install -g @anthropic-ai/claude-code`
+- `claude login` (한 번, OAuth 대화형) 또는 CI에서는 `claude setup-token` → `CLAUDE_CODE_OAUTH_TOKEN` 환경변수
+
+**상수**: `CLI_TIMEOUT_SECONDS = 600` (10분. 큰 배치 + 모델 응답 지연 여유).
+
+**`ClaudeCliProvider` 클래스**:
+- 생성자:
+  - `shutil.which("claude")`로 CLI 감지. 없으면 `ImportError` + `npm install` · `claude login` 안내.
+  - API 키 검증 없음 (인증은 CLI에 위임).
+- `chat(system_prompt, user_prompt)`:
+  - 커맨드 구성:
+    ```
+    claude -p
+      --output-format json
+      --permission-mode dontAsk
+      --system-prompt "<system_prompt>"
+      --model <config.model>
+    ```
+  - `--permission-mode dontAsk` → 툴 사용 시도가 있으면 **자동 거부** (non-interactive 블로킹 방지).
+  - `--system-prompt` → Claude Code의 기본 agent 지시를 완전히 교체 (순수 분류 응답만 수신).
+  - **user_prompt는 stdin으로 전달** (Windows 커맨드라인 8191자 제한과 특수문자 이스케이프 회피).
+  - `subprocess.run(..., text=True, encoding="utf-8", timeout=CLI_TIMEOUT_SECONDS)`.
+  - 응답 처리:
+    - `returncode != 0` → stderr에 `"not logged in"`·`"authentication"` 등 키워드가 있으면 `claude login` 힌트 포함한 `LLMAPIError`. 그 외에는 exit 코드·stderr 포함 `LLMAPIError`.
+    - stdout을 `json.loads()` → `{"result": "...", "session_id": ..., "is_error": ...}`.
+    - `is_error: true` → `LLMAPIError` (rate limit, 구독 한도 초과 등).
+    - JSON 파싱 실패 → stdout 일부(300자) 포함한 `LLMAPIError`.
+    - `result` 필드가 없거나 문자열이 아니면 `LLMAPIError`.
+  - `subprocess.TimeoutExpired` → `LLMAPIError("타임아웃")`.
+  - `FileNotFoundError` (생성 후 CLI 삭제된 드문 경우) → `LLMAPIError`.
+- `provider_name` → `"claude_cli"`.
+
+**보조 함수**:
+- `_looks_like_auth_error(stderr)` — 소문자 stderr가 `_AUTH_HINT_PATTERNS`(not logged in / authentication / unauthenticated / please log in / login required) 중 하나라도 포함하면 True.
+
+**트레이드오프**:
+- **속도**: 매 호출마다 Node.js 프로세스 기동(~수백 ms). 배치 크기(기본 20)로 오버헤드 희석.
+- **구독 한도**: 분당/일일 사용량 한도에 걸리면 `is_error=true`로 돌아와 `LLMAPIError` 재시도 체인이 자동 백오프한다.
+- **버전 호환성**: CLI의 플래그 이름이 변경되면 어댑터 수정 필요. 현재 검증된 플래그: `-p`, `--output-format`, `--permission-mode`, `--system-prompt`, `--model`.
+
+**에러 메시지 전략**: `ollama_provider.py`가 "Ollama 서버 미실행"을 안내하듯, 여기서는 "구독 로그인 필요"를 안내. 사용자 온보딩 시 가장 흔한 실수를 첫 에러 메시지에 즉시 드러낸다.

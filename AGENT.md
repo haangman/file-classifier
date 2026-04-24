@@ -2,9 +2,18 @@
 
 이 파일은 루트 디렉토리의 모든 파일에 대한 상세 기술 문서이다. 하위 폴더는 각자의 `AGENT.md`를 참고한다:
 
-- [`llm_providers/AGENT.md`](llm_providers/AGENT.md) — LLM 프로바이더 어댑터
+- [`llm_providers/AGENT.md`](llm_providers/AGENT.md) — LLM 프로바이더 어댑터 (4개 API + 1개 CLI)
 - [`tests/AGENT.md`](tests/AGENT.md) — pytest 테스트
 - [`tests/llm_providers/AGENT.md`](tests/llm_providers/AGENT.md) — 프로바이더별 테스트
+
+## 두 가지 실행 모드
+
+분류기는 같은 파이프라인으로 두 과금 모델을 지원한다:
+
+- **API 종량제** — `--provider anthropic|openai|gemini|ollama`. API 키 환경변수 필요.
+- **구독 정액제** — `--provider claude_cli`. Claude Max/Pro 구독 로그인(`claude login`) 세션을 재사용. API 키 불필요.
+
+선택은 CLI 인자 또는 YAML(`llm.provider`) 설정으로만 이루어지며 상위 파이프라인(수집/룰/검증/분류/레포트)은 프로바이더 종류를 모른다.
 
 ---
 

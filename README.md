@@ -34,21 +34,38 @@ Python 3.10 이상 필요.
 
 ```bash
 pip install -r requirements.txt
-
-# 사용할 프로바이더의 SDK만 추가로 설치:
-pip install anthropic          # Anthropic Claude
-pip install openai             # OpenAI GPT / Azure OpenAI
-pip install google-generativeai  # Google Gemini
-# Ollama는 requests만 쓰므로 추가 설치 불필요
 ```
 
-API 키는 환경변수로 설정:
+### 실행 모드 선택
+
+분류기는 두 과금 모델 중 하나로 동작한다. 둘 다 같은 파이프라인·CLI를 사용하며 `--provider` 인자 하나로 전환된다.
+
+**Mode A — LLM API (종량제)**
+
+사용할 프로바이더의 SDK를 설치하고 API 키를 환경변수로 설정한다.
 
 ```bash
+pip install anthropic                # anthropic 프로바이더
+pip install openai                   # openai 프로바이더
+pip install google-generativeai      # gemini 프로바이더
+# ollama 프로바이더는 requests만 쓰므로 추가 설치 불필요
+
 export ANTHROPIC_API_KEY=...
 export OPENAI_API_KEY=...
 export GEMINI_API_KEY=...
 ```
+
+**Mode B — Claude CLI (Max/Pro 구독 정액제)** ⭐
+
+Anthropic API 비용 없이 기존 Claude 구독으로 돌린다. Node.js Claude Code CLI 설치 후 OAuth 로그인:
+
+```bash
+npm install -g @anthropic-ai/claude-code   # Claude Code CLI
+claude login                                # 구독 OAuth (한 번)
+# CI 환경에서는: claude setup-token → export CLAUDE_CODE_OAUTH_TOKEN=...
+```
+
+API 키는 필요 없다. 분류기는 OAuth 세션을 재사용하여 `claude -p` 서브프로세스로 호출한다.
 
 ## 사용법
 
@@ -56,8 +73,11 @@ export GEMINI_API_KEY=...
 # 1. 기본 설정 파일 생성 (CWD에 file-classifier.yaml)
 python main.py --init-config
 
-# 2. 프로젝트 분류
+# 2. 프로젝트 분류 (기본 프로바이더 = anthropic API)
 python main.py /path/to/project
+
+# 구독 요금제로 돌리기 (API 키 불필요)
+python main.py /path/to/project --provider claude_cli
 
 # 주요 옵션
 python main.py /path/to/project --skip-verify      # LLM 검증 건너뛰기 (비용 절감)
