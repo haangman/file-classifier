@@ -9,7 +9,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from main import build_parser, init_config_file, main, run
+from main import build_parser, ensure_utf8_streams, init_config_file, main, run
 
 
 # ─────────────────────────────────────────────────────────
@@ -208,3 +208,48 @@ class TestMainEntryPoint:
     def test_main_no_args_returns_nonzero(self, capsys):
         code = main([])
         assert code == 1
+
+
+class TestEnsureUtf8Streams:
+    def test_reconfigures_non_utf8_stream(self, monkeypatch):
+        """비-UTF8 인코딩 스트림이 utf-8로 재구성되어야 한다."""
+        from unittest.mock import MagicMock
+
+        fake_stdout = MagicMock()
+        fake_stdout.encoding = "cp949"
+        fake_stdout.reconfigure = MagicMock()
+        fake_stderr = MagicMock()
+        fake_stderr.encoding = "cp949"
+        fake_stderr.reconfigure = MagicMock()
+
+        monkeypatch.setattr(sys, "stdout", fake_stdout)
+        monkeypatch.setattr(sys, "stderr", fake_stderr)
+
+        ensure_utf8_streams()
+        fake_stdout.reconfigure.assert_called_once_with(
+            encoding="utf-8", errors="replace"
+        )
+        fake_stderr.reconfigure.assert_called_once_with(
+            encoding="utf-8", errors="replace"
+        )
+
+    def test_skips_already_utf8_stream(self, monkeypatch):
+        from unittest.mock import MagicMock
+
+        fake_stdout = MagicMock()
+        fake_stdout.encoding = "utf-8"
+        fake_stdout.reconfigure = MagicMock()
+
+        monkeypatch.setattr(sys, "stdout", fake_stdout)
+        monkeypatch.setattr(sys, "stderr", fake_stdout)  # 같은 객체
+
+        ensure_utf8_streams()
+        fake_stdout.reconfigure.assert_not_called()
+
+    def test_stream_without_reconfigure_is_tolerated(self, monkeypatch):
+        """reconfigure 메서드가 없는 스트림도 에러 없이 처리."""
+        import io
+
+        monkeypatch.setattr(sys, "stdout", io.StringIO())
+        monkeypatch.setattr(sys, "stderr", io.StringIO())
+        ensure_utf8_streams()  # 예외 없이 반환

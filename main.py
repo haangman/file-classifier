@@ -8,6 +8,22 @@ import sys
 from pathlib import Path
 from typing import Optional
 
+
+def ensure_utf8_streams() -> None:
+    """Windows cp949 등 비-UTF8 콘솔에서도 이모지 출력이 깨지지 않도록 재구성.
+    실패 시 errors='replace'로 안전한 대체."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        encoding = (getattr(stream, "encoding", "") or "").lower()
+        if encoding in ("utf-8", "utf8"):
+            continue
+        try:
+            reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, OSError):
+            pass
+
 from collector import collect_files
 from config_loader import AppConfig, get_default_config_path, load_config
 from llm_classifier import classify_by_llm, verify_path_classifications
@@ -201,6 +217,7 @@ def run(args: argparse.Namespace) -> int:
 
 
 def main(argv: Optional[list[str]] = None) -> int:
+    ensure_utf8_streams()
     parser = build_parser()
     args = parser.parse_args(argv)
     return run(args)
