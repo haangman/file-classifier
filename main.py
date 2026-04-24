@@ -1,0 +1,210 @@
+"""CLI 엔트리포인트 (plan.md §12). 전체 파이프라인 오케스트레이션."""
+
+from __future__ import annotations
+
+import argparse
+import shutil
+import sys
+from pathlib import Path
+from typing import Optional
+
+from collector import collect_files
+from config_loader import AppConfig, get_default_config_path, load_config
+from llm_classifier import classify_by_llm, verify_path_classifications
+from llm_providers import create_provider
+from logger import setup_logging
+from models import Category, ClassificationMethod, ClassificationResult, Confidence
+from progress import ProgressDisplay
+from reporter import generate_report
+from rule_classifier import classify_by_rules
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="소프트웨어 프로젝트 파일 자동 분류기",
+    )
+    parser.add_argument("project_root", nargs="?", default=None,
+                        help="분류할 프로젝트 루트 경로")
+    parser.add_argument("-c", "--config", default=None, help="설정 파일 경로")
+    parser.add_argument("-o", "--output", default=None, help="출력 디렉토리")
+    parser.add_argument("--skip-llm", action="store_true", help="LLM 단계 건너뛰기")
+    parser.add_argument("--skip-verify", action="store_true",
+                        help="경로 분류 LLM 검증 건너뛰기")
+    parser.add_argument("--provider", default=None,
+                        help="LLM 프로바이더 (anthropic|openai|gemini|ollama)")
+    parser.add_argument("--model", default=None, help="모델명")
+    parser.add_argument("--api-key", default=None, help="API 키")
+    parser.add_argument("--base-url", default=None, help="API 엔드포인트 URL")
+    parser.add_argument("--batch-size", type=int, default=None, help="배치 크기")
+    parser.add_argument("--include-ignored", action="store_true",
+                        help="무시 디렉토리 포함")
+    parser.add_argument("--verbose", action="store_true", help="상세 모드")
+    parser.add_argument("--init-config", action="store_true",
+                        help="기본 설정 파일 생성 후 종료")
+    return parser
+
+
+def _cli_overrides(args: argparse.Namespace) -> dict:
+    overrides = {
+        "verbose": args.verbose,
+        "skip_llm": args.skip_llm,
+        "skip_verify": args.skip_verify,
+        "include_ignored": args.include_ignored,
+        "project_root": args.project_root or "",
+    }
+    for key in ("provider", "model", "api_key", "base_url", "batch_size", "output"):
+        val = getattr(args, key.replace("-", "_"))
+        if val is not None:
+            overrides[key] = val
+    return overrides
+
+
+def init_config_file(target_dir: Path) -> Path:
+    """프로그램 디렉토리의 config_default.yaml을 target_dir/file-classifier.yaml로 복사."""
+    src = Path(__file__).resolve().parent / "config_default.yaml"
+    dest = target_dir / "file-classifier.yaml"
+    shutil.copy(str(src), str(dest))
+    return dest
+
+
+def run(args: argparse.Namespace) -> int:
+    """종료 코드 반환."""
+    if args.init_config:
+        dest = init_config_file(Path.cwd())
+        print(f"✅ 설정 파일을 생성했습니다: {dest}")
+        return 0
+
+    if not args.project_root:
+        print("오류: project_root가 필요합니다. --help 참고.", file=sys.stderr)
+        return 1
+
+    project_root = Path(args.project_root).resolve()
+    if not project_root.exists():
+        print(f"오류: project_root를 찾을 수 없음: {project_root}", file=sys.stderr)
+        return 1
+
+    config_path = args.config or get_default_config_path()
+    try:
+        config: AppConfig = load_config(config_path, _cli_overrides(args))
+    except (FileNotFoundError, ValueError) as e:
+        print(f"오류: 설정 로드 실패 — {e}", file=sys.stderr)
+        return 1
+
+    try:
+        Path(config.output.directory).mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        print(f"오류: 출력 디렉토리 생성 실패 — {e}", file=sys.stderr)
+        return 1
+
+    logger = setup_logging(config.logging, config.output, verbose=args.verbose)
+    progress = ProgressDisplay(verbose=args.verbose)
+    progress.start()
+
+    # 1. 수집
+    progress.section("Collecting files")
+    try:
+        files = collect_files(str(project_root), config.collector, progress, logger)
+    except (FileNotFoundError, NotADirectoryError) as e:
+        logger.error(f"파일 수집 실패: {e}")
+        print(f"오류: {e}", file=sys.stderr)
+        return 1
+
+    if not files:
+        print("분류할 파일이 없습니다.", file=sys.stderr)
+        return 0
+
+    # 2. 룰 분류
+    progress.section("Rule-based classification")
+    high_confidence, medium_confidence, unclassified = classify_by_rules(
+        files, config.rules, progress, logger,
+    )
+
+    # 3. LLM 준비
+    provider = None
+    provider_info: Optional[dict] = None
+    needs_llm = (medium_confidence and not config.skip_llm and not config.skip_verify) \
+        or (unclassified and not config.skip_llm)
+
+    if needs_llm:
+        try:
+            provider = create_provider(config.llm)
+        except (ImportError, ValueError) as e:
+            print(f"오류: LLM 프로바이더 초기화 실패 — {e}", file=sys.stderr)
+            return 1
+        provider_info = {
+            "provider": provider.provider_name,
+            "model": provider.model_name,
+        }
+
+    # 4. LLM 검증
+    verification_stats: Optional[dict] = None
+    if medium_confidence:
+        if config.skip_llm or config.skip_verify:
+            # medium 유지하여 확정
+            verified = list(medium_confidence)
+            logger.info(f"LLM 검증 건너뜀: medium {len(verified)}개 그대로 확정")
+        else:
+            progress.section("Verifying path-based classifications")
+            verified = verify_path_classifications(
+                provider, medium_confidence, config, progress, logger,
+            )
+            confirmed = sum(
+                1 for r in verified
+                if r.method is ClassificationMethod.RULE_PATH_VERIFIED
+            )
+            reclassified = sum(
+                1 for r in verified
+                if r.method is ClassificationMethod.LLM_RECLASSIFIED
+            )
+            verification_stats = {
+                "total": len(verified),
+                "confirmed": confirmed,
+                "reclassified": reclassified,
+            }
+    else:
+        verified = []
+
+    # 5. LLM 분류
+    llm_results: list[ClassificationResult] = []
+    if unclassified:
+        if config.skip_llm:
+            # 모두 Others/low/needs-review
+            logger.info(f"LLM 분류 건너뜀: 미매칭 {len(unclassified)}개 → Others")
+            from llm_classifier import _make_fallback_result
+            llm_results = [
+                _make_fallback_result(f, "LLM 건너뜀") for f in unclassified
+            ]
+        else:
+            progress.section(
+                f"LLM classification ({provider.provider_name} / {provider.model_name})"
+            )
+            classified_context = high_confidence + verified
+            llm_results = classify_by_llm(
+                provider, unclassified, config, classified_context, progress, logger,
+            )
+
+    # 6. 병합 + 레포트
+    all_results = high_confidence + verified + llm_results
+    progress.section("Generating reports")
+    generate_report(
+        all_results, str(project_root), config, verification_stats, progress, logger,
+    )
+
+    # 7. 요약
+    progress.show_summary(
+        results=all_results,
+        provider_info=provider_info,
+        config_path=config.config_path,
+        verification_stats=verification_stats,
+    )
+    return 0
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return run(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
