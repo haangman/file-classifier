@@ -210,7 +210,11 @@ main.py ──┬→ config_loader.py ──→ models.py
   - 모든 판단이 `[MATCH]`/`[SKIP]`/`[MISS]`/`[TAG]` 접두사로 `logger.debug`에 기록됨.
   - 완료 시 `progress.complete_rules(high, medium, unmatched, total)` 호출.
 
-**`_classify_by_path`의 `exclude_extensions` 로직 (핵심)**:
+**`_classify_by_path` 매칭 규칙 (핵심)**:
+- **디렉토리 경계 매칭**: path를 앞에 `/`를 붙여 감싼 뒤 패턴 앞에도 `/`를 붙여 부분 문자열 매칭. 즉 패턴은 path 시작이거나 `/` 직후 위치에서만 매칭된다.
+  - `vendor/` 패턴 → `vendor/x.js`(루트), `pkg/vendor/x.js`(중첩) 매칭. `mavendor/x.js`는 **미매칭**.
+  - `cmd/` 패턴 → `frontend/components/cmd-runner/x.ts`는 **미매칭**(경계가 `-`로 끊김).
+  - `test_` 같은 trailing slash 없는 prefix 패턴도 동일 규칙: `pkg/test_data.py`는 매칭, `pkg/attest_data.py`는 미매칭.
 - 리스트 순서대로 첫 매칭 반환.
 - 룰의 `exclude_extensions`에 파일 확장자가 포함되면 해당 룰 **건너뛰고 다음 룰 시도** (즉 fall-through). 모든 룰에서 제외되면 미매칭으로 간다.
 - 예: `docs/generate.py`는 `docs/` 룰이 `.py`를 제외하므로 → LLM으로 위임. `vendor/pkg.py`는 `vendor/` 룰에 제외가 없으므로 Vendor로 매칭.

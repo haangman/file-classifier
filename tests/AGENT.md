@@ -1,6 +1,6 @@
 # AGENT.md (tests/)
 
-pytest 테스트 모음. 총 **203개 테스트**가 프로젝트 전 모듈을 커버한다 (이 폴더 159 + `llm_providers/` 44). LLM 관련 테스트는 모두 모킹으로 네트워크 호출 없이 실행. Claude CLI 테스트도 `subprocess.run`·`shutil.which` 모킹으로 CLI 설치 없이 통과. 가상 분류 대상인 `sample-project/`는 루트 `conftest.py`의 `collect_ignore_glob`로 컬렉션에서 제외된다.
+pytest 테스트 모음. 총 **209개 테스트**가 프로젝트 전 모듈을 커버한다 (이 폴더 165 + `llm_providers/` 44). LLM 관련 테스트는 모두 모킹으로 네트워크 호출 없이 실행. Claude CLI 테스트도 `subprocess.run`·`shutil.which` 모킹으로 CLI 설치 없이 통과. 가상 분류 대상인 `sample-project/`는 루트 `conftest.py`의 `collect_ignore_glob`로 컬렉션에서 제외된다.
 
 ## 공통 규약
 
@@ -15,7 +15,7 @@ pytest 테스트 모음. 총 **203개 테스트**가 프로젝트 전 모듈을 
 ## 테스트 실행
 
 ```bash
-pytest                                        # 전체 (203개)
+pytest                                        # 전체 (209개)
 pytest -v                                     # 상세 출력
 pytest tests/test_rule_classifier.py          # 모듈 단위
 pytest tests/test_rule_classifier.py::TestMatchOrder   # 클래스 단위
@@ -33,7 +33,7 @@ pytest --collect-only                         # 테스트 트리만 출력
 | [`test_logger.py`](#test_loggerpy) | `logger.py` | 8 |
 | [`test_progress.py`](#test_progresspy) | `progress.py` | 13 |
 | [`test_collector.py`](#test_collectorpy) | `collector.py` | 20 |
-| [`test_rule_classifier.py`](#test_rule_classifierpy) | `rule_classifier.py` | 16 |
+| [`test_rule_classifier.py`](#test_rule_classifierpy) | `rule_classifier.py` | 22 |
 | [`test_llm_classifier.py`](#test_llm_classifierpy) | `llm_classifier.py` | 31 |
 | [`test_reporter.py`](#test_reporterpy) | `reporter.py` | 24 |
 | [`test_main.py`](#test_mainpy) | `main.py` | 15 |
@@ -140,6 +140,7 @@ CLAUDE.md §4의 핵심 계약들:
 | `TestPathExcludeExtensions` | **오분류 방지 핵심**: excluded 확장자는 미매칭 / 제외 없는 확장자는 여전히 매칭 / `vendor/`는 exclusion 없으므로 .py도 Vendor / **fall-through**: 제외된 룰 다음의 룰에 매칭되면 그 결과로 분류 |
 | `TestThreeWayReturn` | 혼합 입력이 `(high, medium, unclassified)`로 정확히 분할 |
 | `TestGeneratedTag` | `AUTO-GENERATED` 등 마커 감지 → `"generated"` tag 추가 / 마커 없으면 tag 없음 / **상단 10줄만 검사** (11번째 줄 마커는 무시) |
+| `TestPathBoundaryMatching` (6) | **디렉토리 경계 매칭 회귀 가드**: `vendor/` 패턴이 `mavendor/`에 미매칭 / `cmd/`가 `cmd-runner/`에 미매칭 / 루트(`vendor/x.js`)·중첩(`pkg/vendor/x.js`) 매칭 유지 / `test_` 패턴이 `attest_`에 미매칭이지만 경계 직후 `test_`엔 매칭 / `.github/workflows/` 패턴이 `not.github/workflows/`에 미매칭 |
 
 **헬퍼**:
 - `_fm(path, ext=None, preview=None, is_binary=False)` — 편의 FileMetadata 생성기.
