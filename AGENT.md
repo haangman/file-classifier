@@ -286,10 +286,13 @@ main.py ──┬→ config_loader.py ──→ models.py
 - `_build_html(data) -> str` — 인터랙티브 트리 탐색기.
   - 단일 정적 HTML(외부 CDN/빌드 단계 없음, 오프라인 동작). 인라인 CSS + vanilla JS만 사용.
   - **상단**: 헤더 메타 + 9개 카테고리 칩(클릭 시 on/off 토글) + 대시보드 카드 3개(요약/방법/Confidence) + 검증 결과.
-  - **하단 explorer**: 좌측 폴더 트리 패널(`#tree-root`) + 우측 파일 상세 패널(`#detail-panel`).
+  - **하단 explorer**: flex 3분할 — 좌측 트리 패널(`#tree-panel`, `#tree-root`) · 가운데 드래그 가능한 splitter(`#splitter`, role=separator) · 우측 파일 상세 패널(`#detail-panel`).
+  - **Resizable splitter**: 마우스 드래그로 트리/상세 패널 폭 조절. `min 200px`~`max(explorer width - 280px, 1000px)` 제약. localStorage 키 `classifier:tree-width`에 너비 저장(200~1000 범위 검증 후 복원). 모바일(<1024px)에서는 column 적층 + splitter 숨김.
   - 데이터는 `<script id="classifier-data" type="application/json">`에 임베드, 색 매핑은 `classifier-colors`에 임베드. JS가 `JSON.parse`로 읽음.
   - **트리 합성은 클라이언트**: path 배열 → 디렉토리 트리. 각 폴더 노드는 자손 카테고리 카운트를 들고 있고, 활성 카테고리만 색 원 배지로 표시.
-  - **카테고리 토글**: `Set<string> activeCategories`로 상태 관리. 칩 클릭 → 트리 재렌더 (비활성 카테고리만 있는 폴더는 DOM 미생성).
+  - **Lazy render (대용량 최적화)**: 노드의 `expanded` 플래그로 펼쳐진 폴더의 자식 DOM만 생성. 초기에는 루트 직계 자식 폴더(depth 0)만 펼침. 사용자가 클릭으로 펼치는 순간 `dataset.built='1'`로 마킹하며 한 번만 lazy build. 5000+ 파일에서도 초기 페인트가 가벼움.
+  - **Event delegation**: `#tree-root` 한 곳에 click 리스너 1개. `event.target.closest('.tree-row')` + `nodeIndex: Map<fullPath, node>`로 O(1) 디스패치. 노드별 `addEventListener` 0개 — 메모리·이벤트 비용이 파일 수에 무관.
+  - **카테고리 토글**: `Set<string> activeCategories`로 상태 관리. 칩 클릭 → `renderTree()` 재호출 (비활성 카테고리만 있는 폴더는 DOM 미생성). 사용자가 펼친 폴더의 expanded 상태는 노드 객체에 보존.
   - **파일 클릭 → 상세 패널**: path / 카테고리 pill / confidence / method / reason / tags 표시.
   - **XSS 방어**: `_safe_json_for_html`이 `<`, `>`, `&`, U+2028/2029를 unicode escape로 인코딩 → 임베디드 데이터에 어떤 HTML 토큰도 raw로 새지 않음 (OWASP 권장 패턴).
   - `needs-review` 태그는 `tag-review` 클래스로 빨간색 강조.

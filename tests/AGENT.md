@@ -1,6 +1,6 @@
 # AGENT.md (tests/)
 
-pytest 테스트 모음. 총 **199개 테스트**가 프로젝트 전 모듈을 커버한다 (이 폴더 155 + `llm_providers/` 44). LLM 관련 테스트는 모두 모킹으로 네트워크 호출 없이 실행. Claude CLI 테스트도 `subprocess.run`·`shutil.which` 모킹으로 CLI 설치 없이 통과. 가상 분류 대상인 `sample-project/`는 루트 `conftest.py`의 `collect_ignore_glob`로 컬렉션에서 제외된다.
+pytest 테스트 모음. 총 **203개 테스트**가 프로젝트 전 모듈을 커버한다 (이 폴더 159 + `llm_providers/` 44). LLM 관련 테스트는 모두 모킹으로 네트워크 호출 없이 실행. Claude CLI 테스트도 `subprocess.run`·`shutil.which` 모킹으로 CLI 설치 없이 통과. 가상 분류 대상인 `sample-project/`는 루트 `conftest.py`의 `collect_ignore_glob`로 컬렉션에서 제외된다.
 
 ## 공통 규약
 
@@ -15,7 +15,7 @@ pytest 테스트 모음. 총 **199개 테스트**가 프로젝트 전 모듈을 
 ## 테스트 실행
 
 ```bash
-pytest                                        # 전체 (199개)
+pytest                                        # 전체 (203개)
 pytest -v                                     # 상세 출력
 pytest tests/test_rule_classifier.py          # 모듈 단위
 pytest tests/test_rule_classifier.py::TestMatchOrder   # 클래스 단위
@@ -35,7 +35,7 @@ pytest --collect-only                         # 테스트 트리만 출력
 | [`test_collector.py`](#test_collectorpy) | `collector.py` | 20 |
 | [`test_rule_classifier.py`](#test_rule_classifierpy) | `rule_classifier.py` | 16 |
 | [`test_llm_classifier.py`](#test_llm_classifierpy) | `llm_classifier.py` | 31 |
-| [`test_reporter.py`](#test_reporterpy) | `reporter.py` | 20 |
+| [`test_reporter.py`](#test_reporterpy) | `reporter.py` | 24 |
 | [`test_main.py`](#test_mainpy) | `main.py` | 15 |
 | [`__init__.py`](#__init__py) | (빈 파일) | — |
 
@@ -171,12 +171,12 @@ CLAUDE.md §4의 핵심 계약들:
 
 ## `test_reporter.py`
 
-JSON 스키마(7) + 인터랙티브 HTML 빌더(11) + 엔드투엔드 파일 기록(2) = 총 20개.
+JSON 스키마(7) + 인터랙티브 HTML 빌더(15) + 엔드투엔드 파일 기록(2) = 총 24개.
 
 | 클래스 | 검증 항목 |
 |--------|----------|
 | `TestBuildJson` (7) | **카운트·퍼센트 계산** / **9개 카테고리 항상 포함(0이어도)** / **8개 방법 항상 포함** / verification_stats 전파 / 검증 건너뜀 시 None / 파일 엔트리 전 필드 / LLM provider 정보 |
-| `TestBuildHtml` (11) | doctype + 칩/트리/상세 컨테이너 / 임베디드 JSON에 raw HTML 토큰 미주입(unicode escape) / 검증 통계 표시 / 검증 건너뜀 메시지 / `tag-review` CSS 정의 / `<script id="classifier-data">` JSON 임베드 + `JSON.loads` 파싱 가능 / **9개 카테고리 칩 모두 존재** / **9개 카테고리 색 hex 모두 출력** / `</script>` 페이로드 차단(script 태그 정확히 3개) / `tree-panel`+`detail-panel` 컨테이너 / `CATEGORY_COLORS` 9개 커버 |
+| `TestBuildHtml` (15) | doctype + 칩/트리/상세 컨테이너 / 임베디드 JSON에 raw HTML 토큰 미주입(unicode escape) / 검증 통계 표시 / 검증 건너뜀 메시지 / `tag-review` CSS 정의 / `<script id="classifier-data">` JSON 임베드 + `JSON.loads` 파싱 가능 / **9개 카테고리 칩 모두 존재** / **9개 카테고리 색 hex 모두 출력** / `</script>` 페이로드 차단(script 태그 정확히 3개) / `tree-panel`+`detail-panel` 컨테이너 / `CATEGORY_COLORS` 9개 커버 / **splitter 컨테이너**(id/class/role=separator/tree-panel id) / **CSS splitter 스타일**(.splitter+col-resize+flex+.dragging) / **JS event delegation + lazy render**(setupTreeDelegation·closest·node.expanded·dataset.built·setupSplitter, 노드별 row.addEventListener('click') 0회) / **5000개 파일 회귀 가드**(_build_html < 2초, 출력 100KB~6MB, 임베디드 JSON에 5000개 모두) |
 | `TestGenerateReport` (2) | JSON/HTML 파일 실제 기록 / 중첩 출력 디렉토리 자동 생성 |
 
 **헬퍼**: `_fm`, `_r`(ClassificationResult 생성), `_make_app_config(tmp_path, out_name)`, `_extract_embedded_data(html_out)` — `<script id="classifier-data">` 본문(JSON) 추출.
