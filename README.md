@@ -95,7 +95,7 @@ python main.py /path/to/project -o ./my-report     # 출력 디렉토리 지정
 기본 출력 디렉토리는 `./classification-output/`:
 
 - `classification-result.json` — 전체 원본 데이터 (파일별 카테고리, 방법, 사유, 태그)
-- `classification-report.html` — 시각화된 레포트 (카테고리 막대, 검증 결과, 파일 목록)
+- `classification-report.html` — **인터랙티브 트리 탐색기**. 폴더 트리 뷰 + 카테고리 칩 토글(on/off로 트리·배지 동기 필터) + 폴더당 카테고리별 색 원 배지 + 파일 클릭 시 우측 상세 패널. 외부 의존성 없는 단일 정적 파일이라 그대로 더블클릭/오프라인에서 열린다.
 - `classification-debug.log` — 분류 판단 전체 로그 (회전 파일)
 
 ## 프로바이더 추가

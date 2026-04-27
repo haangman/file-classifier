@@ -283,12 +283,20 @@ main.py ──┬→ config_loader.py ──→ models.py
   - `confidence_distribution` — `high/medium/low` 전체 포함.
   - `files` — 파일별 `{path, category, confidence, method, reason, tags}`.
 
-- `_build_html(data) -> str`
-  - 인라인 CSS로 독립 페이지(외부 리소스 의존 없음).
-  - 섹션: 카테고리별 막대, 분류 방법 분포, 경로 검증 결과, Confidence 분포, 파일 목록.
-  - 파일 목록은 **최대 5000행** 표시 + 생략 안내.
-  - 모든 사용자 데이터는 `html.escape`로 이스케이프 (경로에 `<script>` 등이 있어도 안전).
+- `_build_html(data) -> str` — 인터랙티브 트리 탐색기.
+  - 단일 정적 HTML(외부 CDN/빌드 단계 없음, 오프라인 동작). 인라인 CSS + vanilla JS만 사용.
+  - **상단**: 헤더 메타 + 9개 카테고리 칩(클릭 시 on/off 토글) + 대시보드 카드 3개(요약/방법/Confidence) + 검증 결과.
+  - **하단 explorer**: 좌측 폴더 트리 패널(`#tree-root`) + 우측 파일 상세 패널(`#detail-panel`).
+  - 데이터는 `<script id="classifier-data" type="application/json">`에 임베드, 색 매핑은 `classifier-colors`에 임베드. JS가 `JSON.parse`로 읽음.
+  - **트리 합성은 클라이언트**: path 배열 → 디렉토리 트리. 각 폴더 노드는 자손 카테고리 카운트를 들고 있고, 활성 카테고리만 색 원 배지로 표시.
+  - **카테고리 토글**: `Set<string> activeCategories`로 상태 관리. 칩 클릭 → 트리 재렌더 (비활성 카테고리만 있는 폴더는 DOM 미생성).
+  - **파일 클릭 → 상세 패널**: path / 카테고리 pill / confidence / method / reason / tags 표시.
+  - **XSS 방어**: `_safe_json_for_html`이 `<`, `>`, `&`, U+2028/2029를 unicode escape로 인코딩 → 임베디드 데이터에 어떤 HTML 토큰도 raw로 새지 않음 (OWASP 권장 패턴).
   - `needs-review` 태그는 `tag-review` 클래스로 빨간색 강조.
+
+- `CATEGORY_COLORS: dict[str, str]` (모듈 상수) — 9개 카테고리 색 hex 매핑(Source=파랑, Vendor=보라, Build=주황, Config=청록, Infra=빨강, Test=초록, Asset=분홍, Doc=갈색, Others=회색). 칩·배지·상세 패널 pill·파일 라벨·CSS 변수가 모두 이 한 곳을 참조한다. import 시점에 9개 카테고리 누락이 없는지 자동 검증.
+
+- `_safe_json_for_html(obj) -> str` — `<script type="application/json">` 안에 안전하게 임베드 가능한 JSON 인코딩 헬퍼. JS의 `JSON.parse`는 unicode escape를 그대로 복원하므로 데이터 손실 없음.
 
 **의존성**: `config_loader.AppConfig`, `models.*`, `progress.ProgressDisplay`, stdlib `html`/`json`/`collections.Counter`/`datetime`.
 
