@@ -389,16 +389,35 @@ th { background: var(--hover); font-weight: 600; }
 .conf-medium { color: #c2410c; font-weight: 600; }
 .conf-low { color: #b91c1c; font-weight: 600; }
 
-/* Explorer (트리 + 상세) */
+/* Explorer (트리 + splitter + 상세) */
 .explorer {
-  display: grid; grid-template-columns: minmax(320px, 1fr) 2fr;
-  gap: 1em; max-width: 1400px; margin: 0 auto;
+  display: flex; gap: 0;
+  max-width: 1400px; margin: 0 auto;
 }
-.tree-panel, .detail-panel {
+.tree-panel {
+  flex: 0 0 360px; min-width: 200px;
   background: var(--panel); border: 1px solid var(--border);
-  border-radius: 8px; padding: 1em; min-height: 400px;
+  border-radius: 8px 0 0 8px; padding: 1em; min-height: 400px;
+  overflow: auto; max-height: 80vh;
 }
-.tree-panel { overflow: auto; max-height: 80vh; }
+.splitter {
+  flex: 0 0 6px; cursor: col-resize;
+  background: var(--border);
+  transition: background 0.1s;
+  position: relative;
+}
+.splitter:hover, .splitter.dragging { background: var(--accent); }
+.splitter::before {
+  content: ''; position: absolute; left: -3px; right: -3px;
+  top: 0; bottom: 0;  /* 클릭 영역 확장 */
+}
+.detail-panel {
+  flex: 1 1 auto; min-width: 280px;
+  background: var(--panel); border: 1px solid var(--border);
+  border-left: none;
+  border-radius: 0 8px 8px 0; padding: 1em; min-height: 400px;
+  overflow: auto; max-height: 80vh;
+}
 
 /* 트리 노드 */
 .tree-node { padding-left: 16px; }
@@ -466,8 +485,12 @@ th { background: var(--hover); font-weight: 600; }
 
 @media (max-width: 1024px) {
   .dashboard-grid { grid-template-columns: 1fr; }
-  .explorer { grid-template-columns: 1fr; }
-  .tree-panel { max-height: 50vh; }
+  .explorer { flex-direction: column; }
+  .tree-panel, .detail-panel {
+    flex: 1 1 auto; max-height: 50vh;
+    border-radius: 8px; border-left: 1px solid var(--border);
+  }
+  .splitter { display: none; }
 }
 """
 
@@ -482,11 +505,14 @@ _JS = r"""
   const ALL_CATS = Object.keys(COLORS);
 
   const activeCategories = new Set(ALL_CATS);
+  // path → 노드 객체. 위임 핸들러가 path로 노드를 O(1) 조회.
+  const nodeIndex = new Map();
   let selectedPath = null;
 
   // 트리 합성: files 배열 → 디렉토리 트리
   function buildTree(files) {
-    const root = { name: '', type: 'dir', fullPath: '', children: new Map(), counts: {} };
+    const root = { name: '', type: 'dir', fullPath: '', children: new Map(),
+                   counts: {}, expanded: true };
     for (const f of files) {
       const parts = f.path.split('/').filter(Boolean);
       let cur = root;
@@ -502,7 +528,7 @@ _JS = r"""
             const childPath = parts.slice(0, i + 1).join('/');
             cur.children.set(seg, {
               name: seg, type: 'dir', fullPath: childPath,
-              children: new Map(), counts: {},
+              children: new Map(), counts: {}, expanded: false,
             });
           }
           cur = cur.children.get(seg);
@@ -512,8 +538,20 @@ _JS = r"""
     return root;
   }
 
-  // 카테고리 카운트 누적 (활성 카테고리 + 모든 카테고리 두 번 계산하지 않고,
-  // 렌더 시 active set으로 필터해서 표시)
+  // 노드 인덱스 (fullPath → node) + 초기 펼침 상태 설정
+  function indexAndInitExpansion(node, depth) {
+    if (node.type === 'dir') {
+      // 루트(depth=-1)의 직계 자식(폴더 깊이 0)은 펼침, 그 이하는 접힘.
+      // 대용량에서 초기 DOM 노드 수를 직계 자식 수준으로 제한.
+      if (depth >= 0) node.expanded = (depth === 0);
+      nodeIndex.set(node.fullPath, node);
+      for (const c of node.children.values()) indexAndInitExpansion(c, depth + 1);
+    } else {
+      nodeIndex.set(node.fullPath, node);
+    }
+  }
+
+  // 카테고리 카운트 누적 (한 번만 — 카테고리 토글에 영향 없음)
   function computeCounts(node) {
     if (node.type === 'file') {
       return { [node.fileMeta.category]: 1 };
@@ -529,7 +567,7 @@ _JS = r"""
     return counts;
   }
 
-  // 활성 카테고리 기준 가시 파일 수가 0이면 false
+  // 활성 카테고리 기준 가시 여부
   function isVisible(node) {
     if (node.type === 'file') {
       return activeCategories.has(node.fileMeta.category);
@@ -540,40 +578,41 @@ _JS = r"""
     return false;
   }
 
-  // 렌더 — 트리 영역 전체를 갈아끼움
-  function renderTree() {
-    const root = treeRoot;
-    const container = document.getElementById('tree-root');
-    container.innerHTML = '';
-    if (root.children.size === 0) {
-      container.textContent = '(파일 없음)';
-      return;
-    }
-    // 정렬: 폴더 먼저, 같은 종류면 가나다순
-    const sorted = [...root.children.values()].sort(compareNodes);
-    for (const child of sorted) {
-      if (!isVisible(child)) continue;
-      container.appendChild(renderNode(child, 0));
-    }
-  }
-
   function compareNodes(a, b) {
     if (a.type !== b.type) return a.type === 'dir' ? -1 : 1;
     return a.name.localeCompare(b.name);
   }
 
-  function renderNode(node, depth) {
-    const wrap = document.createElement('div');
-    wrap.className = 'tree-node';
+  // 렌더 — 트리 영역 전체를 갈아끼움 (카테고리 토글 시).
+  // 단 expanded=false인 폴더는 자식 DOM을 만들지 않으므로 비용은 펼쳐진 노드 수에만 비례.
+  function renderTree() {
+    const container = document.getElementById('tree-root');
+    container.innerHTML = '';
+    if (treeRoot.children.size === 0) {
+      container.textContent = '(파일 없음)';
+      return;
+    }
+    const sorted = [...treeRoot.children.values()].sort(compareNodes);
+    const frag = document.createDocumentFragment();
+    for (const child of sorted) {
+      if (!isVisible(child)) continue;
+      frag.appendChild(renderNode(child, 0));
+    }
+    container.appendChild(frag);
+  }
 
+  // row 헤더만 만든다. 자식은 expanded일 때만 같이 렌더.
+  function buildRow(node) {
     const row = document.createElement('div');
     row.className = 'tree-row';
     row.dataset.path = node.fullPath;
     row.dataset.type = node.type;
+    if (selectedPath === node.fullPath) row.classList.add('selected');
 
     if (node.type === 'dir') {
       const arrow = document.createElement('span');
       arrow.className = 'tree-arrow';
+      if (!node.expanded) arrow.classList.add('collapsed');
       arrow.textContent = '▼';
       row.appendChild(arrow);
 
@@ -589,7 +628,6 @@ _JS = r"""
 
       const badges = document.createElement('span');
       badges.className = 'tree-badges';
-      // 활성 카테고리만, 카테고리 정의 순서대로
       for (const cat of ALL_CATS) {
         if (!activeCategories.has(cat)) continue;
         const n = node.counts[cat] || 0;
@@ -602,26 +640,7 @@ _JS = r"""
         badges.appendChild(b);
       }
       row.appendChild(badges);
-
-      const childWrap = document.createElement('div');
-      childWrap.className = 'tree-children';
-
-      const sorted = [...node.children.values()].sort(compareNodes);
-      for (const child of sorted) {
-        if (!isVisible(child)) continue;
-        childWrap.appendChild(renderNode(child, depth + 1));
-      }
-
-      row.addEventListener('click', (e) => {
-        e.stopPropagation();
-        const collapsed = arrow.classList.toggle('collapsed');
-        childWrap.style.display = collapsed ? 'none' : '';
-      });
-
-      wrap.appendChild(row);
-      wrap.appendChild(childWrap);
     } else {
-      // 파일
       const arrow = document.createElement('span');
       arrow.className = 'tree-arrow leaf';
       arrow.textContent = '·';
@@ -644,17 +663,70 @@ _JS = r"""
         t.textContent = 'needs-review';
         row.appendChild(t);
       }
+    }
+    return row;
+  }
 
-      if (selectedPath === node.fullPath) row.classList.add('selected');
+  function renderNode(node) {
+    const wrap = document.createElement('div');
+    wrap.className = 'tree-node';
+    wrap.appendChild(buildRow(node));
 
-      row.addEventListener('click', (e) => {
-        e.stopPropagation();
-        selectFile(node.fileMeta, row);
-      });
-
-      wrap.appendChild(row);
+    if (node.type === 'dir') {
+      const children = document.createElement('div');
+      children.className = 'tree-children';
+      if (node.expanded) {
+        const sorted = [...node.children.values()].sort(compareNodes);
+        const frag = document.createDocumentFragment();
+        for (const c of sorted) {
+          if (!isVisible(c)) continue;
+          frag.appendChild(renderNode(c));
+        }
+        children.appendChild(frag);
+        children.dataset.built = '1';
+      } else {
+        children.style.display = 'none';
+      }
+      wrap.appendChild(children);
     }
     return wrap;
+  }
+
+  // 위임 클릭 핸들러 — 노드별 addEventListener 0개.
+  function setupTreeDelegation() {
+    const treeRootEl = document.getElementById('tree-root');
+    treeRootEl.addEventListener('click', (e) => {
+      const row = e.target.closest('.tree-row');
+      if (!row || !treeRootEl.contains(row)) return;
+      const node = nodeIndex.get(row.dataset.path);
+      if (!node) return;
+      if (node.type === 'dir') toggleDir(node, row);
+      else selectFile(node.fileMeta, row);
+    });
+  }
+
+  function toggleDir(node, rowEl) {
+    node.expanded = !node.expanded;
+    const arrow = rowEl.querySelector('.tree-arrow');
+    if (arrow) arrow.classList.toggle('collapsed', !node.expanded);
+    const childrenWrap = rowEl.parentElement.querySelector(':scope > .tree-children');
+    if (!childrenWrap) return;
+    if (node.expanded) {
+      // 처음 펼치는 경우에만 lazy build
+      if (childrenWrap.dataset.built !== '1') {
+        const sorted = [...node.children.values()].sort(compareNodes);
+        const frag = document.createDocumentFragment();
+        for (const c of sorted) {
+          if (!isVisible(c)) continue;
+          frag.appendChild(renderNode(c));
+        }
+        childrenWrap.appendChild(frag);
+        childrenWrap.dataset.built = '1';
+      }
+      childrenWrap.style.display = '';
+    } else {
+      childrenWrap.style.display = 'none';
+    }
   }
 
   function selectFile(fileMeta, rowEl) {
@@ -754,10 +826,55 @@ _JS = r"""
     });
   }
 
+  // 트리/상세 패널 사이 splitter 드래그.
+  function setupSplitter() {
+    const splitter = document.getElementById('splitter');
+    const treePanel = document.getElementById('tree-panel');
+    if (!splitter || !treePanel) return;
+
+    const KEY = 'classifier:tree-width';
+    const saved = parseInt(localStorage.getItem(KEY) || '0', 10);
+    if (saved >= 200 && saved <= 1000) {
+      treePanel.style.flexBasis = saved + 'px';
+    }
+
+    splitter.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      splitter.classList.add('dragging');
+      document.body.style.cursor = 'col-resize';
+      document.body.style.userSelect = 'none';
+
+      const startX = e.clientX;
+      const startW = treePanel.getBoundingClientRect().width;
+      const explorer = treePanel.parentElement;
+      const maxW = Math.max(280, explorer.getBoundingClientRect().width - 280);
+
+      function onMove(ev) {
+        let w = startW + (ev.clientX - startX);
+        w = Math.max(200, Math.min(maxW, w));
+        treePanel.style.flexBasis = w + 'px';
+      }
+      function onUp() {
+        splitter.classList.remove('dragging');
+        document.body.style.cursor = '';
+        document.body.style.userSelect = '';
+        document.removeEventListener('mousemove', onMove);
+        document.removeEventListener('mouseup', onUp);
+        const w = parseInt(treePanel.style.flexBasis, 10);
+        if (w) localStorage.setItem(KEY, String(w));
+      }
+      document.addEventListener('mousemove', onMove);
+      document.addEventListener('mouseup', onUp);
+    });
+  }
+
   // 부트스트랩
   const treeRoot = buildTree(data.files || []);
   computeCounts(treeRoot);
+  indexAndInitExpansion(treeRoot, -1);
   setupChips();
+  setupTreeDelegation();
+  setupSplitter();
   renderTree();
 })();
 """
@@ -786,10 +903,13 @@ __DASHBOARD__
 __VERIFICATION__
 
 <main class="explorer">
-  <aside class="tree-panel" aria-label="폴더 트리">
+  <aside class="tree-panel" id="tree-panel" aria-label="폴더 트리">
     <h2>폴더 트리</h2>
     <div id="tree-root"></div>
   </aside>
+  <div id="splitter" class="splitter" role="separator"
+       aria-orientation="vertical" aria-label="패널 크기 조절"
+       title="드래그하여 패널 폭 조절" tabindex="0"></div>
   <section class="detail-panel" id="detail-panel" aria-label="파일 상세">
     <h2>파일 상세</h2>
     <p class="placeholder">트리에서 파일을 클릭하면 분류 메타가 여기 표시됩니다.</p>

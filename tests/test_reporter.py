@@ -259,6 +259,81 @@ class TestBuildHtml:
         for color in CATEGORY_COLORS.values():
             assert color.startswith("#") and len(color) == 7
 
+    # ─── 신규: Splitter + lazy render + 5000+ 파일 회귀 가드 ─────
+
+    def test_html_includes_splitter_element(self, tmp_path):
+        """패널 사이 드래그 가능한 splitter 컨테이너가 있어야 한다."""
+        cfg = _make_app_config(tmp_path)
+        data = _build_json([], "/proj", cfg, None)
+        html_out = _build_html(data)
+        assert 'id="splitter"' in html_out
+        assert 'class="splitter"' in html_out
+        assert 'role="separator"' in html_out
+        # 트리 패널은 splitter가 잡을 수 있도록 id 노출
+        assert 'id="tree-panel"' in html_out
+
+    def test_css_defines_splitter_styles(self, tmp_path):
+        """splitter용 col-resize 커서 + flex 기반 레이아웃 + dragging 상태."""
+        cfg = _make_app_config(tmp_path)
+        data = _build_json([], "/proj", cfg, None)
+        html_out = _build_html(data)
+        assert ".splitter" in html_out
+        assert "col-resize" in html_out
+        # explorer는 더 이상 grid가 아니라 flex (splitter가 동적으로 폭 조절 가능)
+        assert ".explorer" in html_out
+        assert "flex: 0 0" in html_out  # tree-panel의 고정 폭 flex-basis
+        assert "splitter.dragging" in html_out or ".splitter.dragging" in html_out
+
+    def test_js_uses_event_delegation_and_lazy_render(self, tmp_path):
+        """노드별 click 리스너가 아니라 위임 + lazy render."""
+        cfg = _make_app_config(tmp_path)
+        data = _build_json([], "/proj", cfg, None)
+        html_out = _build_html(data)
+        # 단일 위임 엔트리포인트
+        assert "setupTreeDelegation" in html_out
+        assert "closest('.tree-row')" in html_out
+        # lazy render 마커: expanded 플래그 + 펼쳐진 폴더만 자식 렌더 + 첫 펼침 시 lazy build
+        assert "node.expanded" in html_out
+        assert "dataset.built" in html_out
+        # splitter 부트스트랩
+        assert "setupSplitter" in html_out
+        # 노드별 row.addEventListener('click'…) 직접 부착이 사라졌어야 한다
+        # (위임 한 곳에서 쓰는 treeRootEl.addEventListener('click'…)는 허용)
+        import re
+        node_listeners = len(re.findall(r"row\.addEventListener\('click'", html_out))
+        assert node_listeners == 0, f"노드별 click 리스너가 아직 {node_listeners}개 남아 있음"
+
+    def test_html_handles_5000_files_within_budget(self, tmp_path):
+        """5000개 파일 데이터셋: _build_html이 합리적 시간/사이즈 내 종료."""
+        import time
+        cfg = _make_app_config(tmp_path)
+        results = []
+        cats = list(Category)
+        # 그럴듯한 디렉토리 분포: 5개 루트 폴더 × 100 하위 × 10 파일 = 5000
+        for i in range(5000):
+            top = i // 1000
+            mid = (i // 100) % 10
+            leaf = i % 100
+            path = f"pkg{top}/sub{mid}/mod{leaf}.py"
+            cat = cats[i % len(cats)]
+            results.append(_r(path, cat, Confidence.HIGH,
+                              ClassificationMethod.LLM_BATCH))
+
+        t0 = time.monotonic()
+        data = _build_json(results, "/proj", cfg, None)
+        html_out = _build_html(data)
+        elapsed = time.monotonic() - t0
+
+        assert elapsed < 2.0, f"_build_html이 5000개 파일에 {elapsed:.2f}s 걸림 (budget 2s)"
+        # 파일 1개당 임베디드 JSON 수 백 바이트 + 정적 골격 ~25KB → 합리 범위
+        assert 100_000 <= len(html_out) <= 6_000_000, \
+            f"5000-files HTML 크기 {len(html_out)} 바이트 (예상 100KB~6MB)"
+        # 임베디드 JSON 안에 모든 파일 path가 들어가 있어야 한다
+        embedded = _extract_embedded_data(html_out)
+        import json as _json
+        parsed = _json.loads(embedded)
+        assert len(parsed["files"]) == 5000
+
 
 # ─────────────────────────────────────────────────────────
 # generate_report 엔드투엔드
