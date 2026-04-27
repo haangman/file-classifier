@@ -137,14 +137,21 @@ def _classify_by_path(
     path_rules: list[PathRule],
     logger: logging.Logger,
 ) -> Optional[tuple[Category, str]]:
-    """경로 룰을 순서대로 적용. exclude_extensions에 해당하면 해당 룰 건너뜀."""
-    # 경로 매칭 판단용: POSIX 슬래시로 이미 정규화된 f.path 사용
-    haystack = file.path + "/" if not file.path.endswith("/") else file.path
-    # "src/..." 와 같은 패턴이 최상위 디렉토리에 매칭되도록 경로 전체로 검사
+    """경로 룰을 순서대로 적용. exclude_extensions에 해당하면 해당 룰 건너뜀.
+
+    매칭은 **디렉토리 경계**에서만 일어난다. path를 앞에 `/`를 붙여 감싼 뒤
+    패턴 앞에도 `/`를 붙여 부분 문자열 매칭을 하므로, 경계 없이 단어가 이어지는
+    경우(예: `vendor/` 패턴이 `mavendor/x.js`에 매칭, `cmd/`가 `cmd-runner/x.ts`에 매칭)
+    는 더 이상 매칭되지 않는다. 루트의 패턴(`vendor/...`)과 중첩 경로의
+    패턴(`pkg/vendor/...`) 양쪽 모두 매칭은 유지된다.
+    """
+    # POSIX 슬래시로 정규화 + 앞에 / 부착 → 시작 경계도 / 매칭으로 통일
     search_path = file.path.replace("\\", "/")
+    bounded = "/" + search_path
 
     for rule in path_rules:
-        if rule.pattern in search_path:
+        needle = "/" + rule.pattern  # 패턴 앞에 / 강제
+        if needle in bounded:
             # exclude_extensions 체크
             if rule.exclude_extensions and file.extension in rule.exclude_extensions:
                 logger.debug(

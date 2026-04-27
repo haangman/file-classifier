@@ -252,3 +252,80 @@ class TestGeneratedTag:
         prog, logger = _progress_and_logger()
         high, medium, un = classify_by_rules(files, rules, prog, logger)
         assert "generated" not in high[0].tags
+
+
+# ─── 디렉토리 경계 매칭 ─────────────────────────────────────────
+
+class TestPathBoundaryMatching:
+    """`pattern in path` 단순 부분 문자열 매칭은 `vendor/`가 `mavendor/`에도
+    걸리는 등 의도하지 않은 매칭을 일으킨다. 디렉토리 경계(`/`)에서만
+    매칭되는지 검증한다.
+    """
+
+    def test_pattern_does_not_match_partial_directory_name(self):
+        """`vendor/` 패턴이 `mavendor/x.js`에 매칭되면 안 된다."""
+        rules = _rule_config(path=[PathRule("vendor/", Category.VENDOR)])
+        files = [_fm("mavendor/x.js", ext=".js")]
+        prog, logger = _progress_and_logger()
+        high, medium, un = classify_by_rules(files, rules, prog, logger)
+        assert medium == []
+        assert un == files
+
+    def test_pattern_does_not_match_word_continuation(self):
+        """`cmd/` 패턴이 `frontend/components/cmd-runner/x.ts`에 매칭되면 안 된다."""
+        rules = _rule_config(path=[PathRule("cmd/", Category.SOURCE)])
+        files = [_fm("frontend/components/cmd-runner/x.ts", ext=".ts")]
+        prog, logger = _progress_and_logger()
+        high, medium, un = classify_by_rules(files, rules, prog, logger)
+        assert medium == []
+        assert un == files
+
+    def test_pattern_matches_at_root_boundary(self):
+        """`vendor/x.js` (루트의 vendor 디렉토리)는 매칭되어야 한다."""
+        rules = _rule_config(path=[PathRule("vendor/", Category.VENDOR)])
+        files = [_fm("vendor/x.js", ext=".js")]
+        prog, logger = _progress_and_logger()
+        high, medium, un = classify_by_rules(files, rules, prog, logger)
+        assert len(medium) == 1
+        assert medium[0].category is Category.VENDOR
+
+    def test_pattern_matches_at_nested_boundary(self):
+        """`pkg/vendor/x.js` 같은 중첩 위치도 매칭되어야 한다."""
+        rules = _rule_config(path=[PathRule("vendor/", Category.VENDOR)])
+        files = [_fm("pkg/vendor/x.js", ext=".js")]
+        prog, logger = _progress_and_logger()
+        high, medium, un = classify_by_rules(files, rules, prog, logger)
+        assert len(medium) == 1
+        assert medium[0].category is Category.VENDOR
+
+    def test_test_underscore_pattern_does_not_match_partial(self):
+        """`test_` 패턴이 `pkg/attest_data.py` 같은 부분 단어에 매칭되면 안 된다.
+
+        반면 `pkg/test_data.py`(디렉토리 경계 직후 `test_`)는 매칭되어야 한다.
+        """
+        rules = _rule_config(path=[PathRule("test_", Category.TEST)])
+        files = [
+            _fm("pkg/attest_data.py", ext=".py"),  # 미매칭 기대
+            _fm("pkg/test_data.py", ext=".py"),    # 매칭 기대
+        ]
+        prog, logger = _progress_and_logger()
+        high, medium, un = classify_by_rules(files, rules, prog, logger)
+        assert [r.file.path for r in medium] == ["pkg/test_data.py"]
+        assert [f.path for f in un] == ["pkg/attest_data.py"]
+
+    def test_dotgithub_workflows_only_matches_real_workflows(self):
+        """`.github/workflows/` 패턴이 임의 폴더 내 `not-dot-github/workflows/`에 안 걸리도록.
+
+        (기존 부분 문자열 매칭에서도 이건 통과했지만, 새 매칭 규칙으로 명시 검증.)
+        """
+        rules = _rule_config(path=[
+            PathRule(".github/workflows/", Category.INFRA),
+        ])
+        files = [
+            _fm(".github/workflows/ci.yml", ext=".yml"),  # 매칭
+            _fm("docs/not.github/workflows/x.yml", ext=".yml"),  # 미매칭(.github 앞에 / 경계 없음)
+        ]
+        prog, logger = _progress_and_logger()
+        high, medium, un = classify_by_rules(files, rules, prog, logger)
+        assert [r.file.path for r in medium] == [".github/workflows/ci.yml"]
+        assert [f.path for f in un] == ["docs/not.github/workflows/x.yml"]
