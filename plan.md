@@ -541,6 +541,14 @@ class ClassificationMethod(Enum):
     LLM_BATCH = "llm:batch"                   # LLM 1차 분류
     LLM_RETRY = "llm:retry"                   # LLM 재시도
 
+@dataclass(frozen=True)
+class GitCommit:
+    hash: str                          # short hash (7자)
+    date: str                          # ISO 8601 with offset
+    author: str                        # 트림됨
+    subject: str                       # 최대 120자 트림
+    rename_from: Optional[str] = None  # rename 추적 시 이전 경로
+
 @dataclass
 class FileMetadata:
     path: str                          # 프로젝트 루트 기준 상대경로
@@ -550,6 +558,10 @@ class FileMetadata:
     preview_lines: list[str]           # 파일 상단 N줄
     directory: str                     # 상위 디렉토리 경로
     is_binary: bool                    # 바이너리 파일 여부
+    # ─ git_analyzer가 사후 주입 (선택 단계)
+    git_commits: Optional[list[GitCommit]] = None  # None=untracked, []=in-tree but no changes
+    repo_id: Optional[str] = None                   # 매핑된 repo id ("repo0", "repo1", ...)
+    git_truncated: bool = False                     # max_commits_per_file 도달 시 True
 
 @dataclass
 class ClassificationResult:
@@ -1236,6 +1248,22 @@ def generate_report(
     "medium": 643,
     "low": 54
   },
+  "git_analysis": {
+    "generated_at": "2026-04-28T00:00:00+09:00",
+    "collection_window_days": 365,
+    "default_window_days": 30,
+    "default_commit_threshold": 5,
+    "repos": [
+      {"id": "repo0", "path": ".", "branch": "main",
+       "resolved_ref": "abc1234 (main)", "shallow": false, "commit_count": 1820}
+    ],
+    "warnings": [],
+    "untracked_count": 3,
+    "git_unavailable": false
+  },
+  "commit_pool": {
+    "abc1234": {"date": "...", "author": "Alice", "subject": "fix"}
+  },
   "files": [
     {
       "path": "docs/generate.py",
@@ -1243,11 +1271,17 @@ def generate_report(
       "confidence": "high",
       "method": "llm:reclassified",
       "reason": "경로는 docs/이지만 Sphinx 빌드 스크립트",
-      "tags": []
+      "tags": [],
+      "repo_id": "repo0",
+      "commits": ["abc1234", "def5678"],
+      "rename_history": [{"hash": "ren1111", "from": "docs/old.py"}],
+      "truncated": false
     }
   ]
 }
 ```
+
+`git_analysis`/`commit_pool`/`files[].commits`는 git 분석이 실행된 경우에만 포함된다. 비활성/실패 시 키 자체가 생략되어 기존 sample-output과 호환된다.
 
 ---
 
@@ -1263,6 +1297,9 @@ def main():
       -o, --output          출력 디렉토리
       --skip-llm            LLM 건너뛰기
       --skip-verify         경로 분류 LLM 검증 건너뛰기
+      --skip-git            git history 분석 건너뛰기
+      --git-window-days N   HTML 슬라이더 N의 초기값 오버라이드
+      --git-commit-threshold K  HTML 슬라이더 K의 초기값 오버라이드
       --provider            프로바이더
       --model               모델명
       --api-key             API 키
@@ -1282,6 +1319,12 @@ def main():
     7. progress.start()
 
     8. [수집] collector.collect_files(...)
+
+    8.5. [Git 분석 (선택)] git_analyzer.analyze_files(...)
+        - config.git_analysis.is_active이고 --skip-git이 아니면 실행.
+        - 각 FileMetadata에 git_commits / repo_id / git_truncated 사후 주입.
+        - 실패 시 git_meta=None으로 두고 분류 단계는 정상 진행 (조용한 fallback).
+        - 반환된 git_meta는 reporter에 그대로 전달되어 JSON에 임베드됨.
 
     9. [룰 분류] rule_classifier.classify_by_rules(...)
        → high_confidence, medium_confidence, unclassified
@@ -1452,6 +1495,12 @@ python main.py /path/to/project -c ./custom-config.yaml
 | 파일 읽기 실패 | 해당 파일 Others/low, WARNING 로그, 계속 진행 |
 | 출력 디렉토리 생성 실패 | 에러 + exit(1) |
 | 로그 파일 생성 실패 | 콘솔 경고 출력, 파일 로깅 없이 계속 진행 |
+| git 명령 없음 (PATH에 git 미설치) | git_unavailable=true 표시, 모든 파일 untracked 처리, 분류 정상 진행 |
+| git_analysis.repo_root에 .git 없음 | 해당 repo 모든 파일 untracked + warning, 다른 repo는 정상 진행 |
+| git log 타임아웃 | 해당 repo만 untracked + warning, 분류 정상 진행 |
+| git log 비-0 종료 | 해당 repo만 untracked + warning + stderr 로그, 분류 정상 진행 |
+| git_analyzer 내부 예외 (Popen 실패 등) | git_meta=None 설정, 분류 정상 진행 (분류는 항상 성공해야 함) |
+| shallow clone | warning 추가 (분석은 진행), HTML 레포트에 표기 |
 
 ---
 
@@ -1465,7 +1514,63 @@ python main.py /path/to/project -c ./custom-config.yaml
 
 ---
 
-## 17. 플랜 검증 체크리스트
+## 17. Git 기반 공통부/가변부 분리 (직교 축)
+
+9개 카테고리 분류와 **직교**하는 두 번째 축. 파일별 git 커밋 history로 공통/가변을 판정한다.
+
+### 17-1. 정의
+- **공통부(commons)**: 최근 N일 윈도우 안에서 커밋 수 < K 인 파일.
+- **가변부(variants)**: 같은 윈도우에서 커밋 수 ≥ K 인 파일.
+- **git-미분류(untracked)**: 매핑이 없거나 git에 트래킹되지 않거나 분석 실패한 파일.
+
+N(윈도우 일수)와 K(기준 커밋수)는 HTML 슬라이더로 **클라이언트사이드 실시간 조절**된다 (서버 재호출 없음). 따라서 git history는 분석 시점에 한 번 수집해서 JSON에 임베드한다.
+
+### 17-2. 설정 (`git_analysis` 섹션)
+- `enabled`, `repos[]` (path/repo_root/branch), `collection_window_days`, `default_window_days`, `default_commit_threshold`, `max_commits_per_file`, `no_merges`, `first_parent`, `per_repo_timeout_seconds`, `parallel_workers`.
+- `repos`가 비거나 `enabled=false`면 단계 자체를 건너뛴다. 매핑이 있으면 자동 실행.
+- `default_window_days <= collection_window_days` (위반 시 설정 검증 실패).
+
+### 17-3. 모듈 책임
+- `git_analyzer.analyze_files(...)`가 단일 진입점. ThreadPoolExecutor로 repo 병렬, NUL 구분 git log 스트리밍 파서로 안전하게 수집.
+- `--name-status -M -C`로 rename/copy 페어 추적하여 `rename_history` 별도 직렬화.
+- `git ls-tree --name-only -z`로 트래킹 파일 셋 산출 → 매핑됐지만 셋에 없는 파일은 untracked로 격하 (.gitignore된 파일도 자연스럽게 untracked로 묶임).
+- 모든 실패는 warnings로 잡아 사용자에게 표시하되 분류 자체는 절대 막지 않는다.
+
+### 17-4. 매핑 규칙
+- 단일 repo 케이스(`path: "."`)와 하위 폴더별 다른 repo (subtree/별도 repo 둘 다) 지원.
+- 파일→repo 매칭은 **가장 긴 path prefix가 우선** (most-specific wins).
+- prefix는 디렉토리 경계만 매칭 (`frontend/`가 `frontend2/file.py`를 잡지 않음).
+
+### 17-5. JSON 페이로드 절감
+- 같은 커밋이 여러 파일에 등장하면 `commit_pool`에 한 번만 저장하고, `files[].commits`는 hash 배열로만 직렬화.
+- subject는 120자 트림, author는 80자 트림.
+- `max_commits_per_file` 도달 시 `truncated=true` 표시 (클라이언트는 이 경우 보수적으로 variants로 단정).
+
+### 17-6. HTML/JS UX
+- 헤더 아래에 슬라이더 2개 (range + number 동기화) + 파티션 칩 3개 (공통부/가변부/git-미분류) + repo 메타 details + warnings details.
+- 카테고리 칩 행과 파티션 칩 행은 시각적으로 분리 (라벨 "분류 카테고리:" / "변경 빈도:"). 두 축은 직교 필터로 동작.
+- 슬라이더 변경 → 디바운스 100ms → 모든 파일 partition 재계산 → 트리/칩 카운트 in-place 갱신 → 선택된 파일 detail의 "윈도우 내 커밋 강조"도 즉시 반영.
+- `now`는 `git_analysis.generated_at` 고정값 사용 (브라우저 시간 X — 같은 HTML을 두 번 열어도 동일한 결과).
+- 트리 노드의 파일 row에 partition pill 작은 배지 표시.
+- 파일 detail 패널에 git history 섹션 추가: 모든 커밋 리스트, 윈도우 내 커밋은 `in-window` 클래스로 강조, 그 외는 회색. truncated/rename_history 안내 표시. 윈도우 내 0개일 땐 "최근 N일 윈도우 내 변경 없음" 헤더.
+- localStorage `classifier:state`에 슬라이더 값 + 카테고리/파티션 활성 상태 저장 (페이지 새로고침 후 복원).
+- `git_analysis`가 JSON에 없으면 슬라이더/파티션 칩 DOM 요소를 렌더하지 않음 (기존 sample-output 호환).
+
+### 17-7. 사용자 가시 한계 / 정책
+- **머지 커밋**: 기본 `--no-merges`. config의 `no_merges: false`로 토글 가능.
+- **rename 추적**: `--name-status -M -C` 기반. 단일 파일 `--follow`보다 정확하며 모든 파일 일괄 처리. 결과는 `rename_history`에 별도 직렬화.
+- **shallow clone**: 감지 시 warning 표시. 분석은 진행하지만 결과가 누락될 수 있음을 사용자에게 알림.
+- **squash/rebase 머지**: 메인 브랜치 history만 보면 평탄해서 "공통부"가 과대평가될 수 있음. `first_parent` 토글로 first-parent only 분석 가능.
+- **submodule**: 명시적 매핑이 없는 submodule 내 파일은 untracked. 별도 repo로 보고 싶으면 `repos`에 항목 추가.
+- **detached HEAD + branch=null**: `resolved_ref`에 hash만 기록. 명시적 브랜치 권장.
+
+### 17-8. CLI 오버라이드
+- `--skip-git`: 강제 비활성.
+- `--git-window-days N` / `--git-commit-threshold K`: 슬라이더 초기값 오버라이드.
+
+---
+
+## 18. 플랜 검증 체크리스트
 
 | 검증 항목 | 결과 |
 |-----------|------|
