@@ -49,8 +49,13 @@ def generate_report(
     verification_stats: Optional[dict],
     progress: ProgressDisplay,
     logger: logging.Logger,
+    git_meta: Optional[dict] = None,
 ) -> tuple[str, str]:
-    """JSON + HTML 레포트 생성. (json_path, html_path) 반환."""
+    """JSON + HTML 레포트 생성. (json_path, html_path) 반환.
+
+    git_meta가 None이 아니면 git 분석 결과(commit_pool, files[].commits 등)도
+    JSON에 포함되고 HTML에 슬라이더/파티션 칩 섹션이 렌더된다.
+    """
     out_dir = Path(config.output.directory)
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -58,7 +63,7 @@ def generate_report(
     html_path = out_dir / config.output.html_filename
     log_path = out_dir / config.output.log_filename
 
-    data = _build_json(results, project_root, config, verification_stats)
+    data = _build_json(results, project_root, config, verification_stats, git_meta)
     json_path.write_text(
         json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8"
     )
@@ -81,6 +86,7 @@ def _build_json(
     project_root: str,
     config: AppConfig,
     verification_stats: Optional[dict],
+    git_meta: Optional[dict] = None,
 ) -> dict:
     total = len(results)
 
@@ -97,18 +103,30 @@ def _build_json(
     conf_counts = Counter(r.confidence for r in results)
     confidence = {c.value: conf_counts.get(c, 0) for c in Confidence}
 
+    # commit pool: hash → 메타. 같은 커밋이 여러 파일에 등장하면 풀에서 한 번만 저장.
+    commit_pool: dict[str, dict] = {}
+    git_active = git_meta is not None
+
     files_out = []
     for r in results:
-        files_out.append({
+        entry = {
             "path": r.file.path,
             "category": r.category.value,
             "confidence": r.confidence.value,
             "method": r.method.value,
             "reason": r.reason,
             "tags": list(r.tags),
-        })
+        }
+        if git_active:
+            commits_field, rename_history = _serialize_git_for_file(r.file, commit_pool)
+            entry["repo_id"] = r.file.repo_id
+            entry["commits"] = commits_field  # None=untracked, []=in-tree but no changes
+            if rename_history:
+                entry["rename_history"] = rename_history
+            entry["truncated"] = bool(r.file.git_truncated)
+        files_out.append(entry)
 
-    return {
+    output: dict = {
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "project_root": project_root,
         "config_file": config.config_path,
@@ -123,6 +141,39 @@ def _build_json(
         "confidence_distribution": confidence,
         "files": files_out,
     }
+
+    if git_active:
+        output["git_analysis"] = git_meta
+        output["commit_pool"] = commit_pool
+
+    return output
+
+
+def _serialize_git_for_file(file_meta, commit_pool: dict[str, dict]) -> tuple:
+    """파일의 git_commits를 (hash 배열, rename_history) 페어로 변환.
+
+    중복 커밋은 commit_pool에 한 번만 저장. 같은 hash가 다른 파일에 등장해도
+    페이로드는 hash 4글자 배열로만 추가된다.
+    """
+    if file_meta.git_commits is None:
+        return None, None
+    if not file_meta.git_commits:
+        return [], None
+
+    hashes: list[str] = []
+    rename_history: list[dict] = []
+    for c in file_meta.git_commits:
+        h = c.hash
+        if h not in commit_pool:
+            commit_pool[h] = {
+                "date": c.date,
+                "author": c.author,
+                "subject": c.subject,
+            }
+        hashes.append(h)
+        if c.rename_from:
+            rename_history.append({"hash": h, "from": c.rename_from})
+    return hashes, (rename_history or None)
 
 
 # ─────────────────────────────────────────────────────────
@@ -153,6 +204,7 @@ def _build_html(data: dict) -> str:
 
     header_meta = _render_header(data)
     chips_html = _render_chips(data)
+    git_controls_html = _render_git_controls(data)
     dashboard_html = _render_dashboard(data)
     verification_html = _render_verification(data.get("verification_stats"))
 
@@ -162,6 +214,7 @@ def _build_html(data: dict) -> str:
         ("__CSS__", _CSS),
         ("__HEADER_META__", header_meta),
         ("__CHIPS__", chips_html),
+        ("__GIT_CONTROLS__", git_controls_html),
         ("__DASHBOARD__", dashboard_html),
         ("__VERIFICATION__", verification_html),
         ("__DATA_JSON__", payload),
@@ -278,6 +331,95 @@ def _render_dashboard(data: dict) -> str:
     )
 
 
+def _render_git_controls(data: dict) -> str:
+    """git_analysis가 있을 때만 슬라이더 + 파티션 칩 + 경고 섹션을 렌더.
+
+    슬라이더의 초기값/max는 git_analysis의 default/collection_window_days 사용.
+    """
+    git = data.get("git_analysis")
+    if not git:
+        return ""
+
+    n_default = int(git.get("default_window_days", 30))
+    n_max = int(git.get("collection_window_days", 365))
+    k_default = int(git.get("default_commit_threshold", 5))
+    # K의 max는 하드코딩 (커밋수 50 이상은 거의 의미 없음)
+    k_max = max(50, k_default + 10)
+
+    warnings = git.get("warnings") or []
+    warnings_html = ""
+    if warnings:
+        items = "".join(f"<li>{html.escape(w)}</li>" for w in warnings)
+        warnings_html = (
+            f"<details class='git-warnings' open>"
+            f"<summary>git 분석 경고 {len(warnings)}건</summary>"
+            f"<ul>{items}</ul></details>"
+        )
+
+    repo_meta_rows = []
+    for r in git.get("repos", []):
+        shallow_tag = " <span class='git-shallow'>shallow</span>" if r.get("shallow") else ""
+        repo_meta_rows.append(
+            f"<tr>"
+            f"<td><code>{html.escape(str(r.get('id', '')))}</code></td>"
+            f"<td><code>{html.escape(str(r.get('path', '')))}</code></td>"
+            f"<td><code>{html.escape(str(r.get('branch') or '(HEAD)'))}</code></td>"
+            f"<td><code>{html.escape(str(r.get('resolved_ref') or '-'))}</code>{shallow_tag}</td>"
+            f"<td>{r.get('commit_count', 0)}</td>"
+            f"</tr>"
+        )
+    repo_table = ""
+    if repo_meta_rows:
+        repo_table = (
+            "<details class='git-repos'>"
+            "<summary>분석된 repo</summary>"
+            "<table><thead><tr><th>id</th><th>path</th><th>branch</th>"
+            "<th>resolved</th><th>commits</th></tr></thead>"
+            f"<tbody>{''.join(repo_meta_rows)}</tbody></table>"
+            "</details>"
+        )
+
+    return (
+        f"<section class='git-controls' aria-label='Git 분석 컨트롤'>"
+        f"  <div class='slider-row'>"
+        f"    <label class='slider-label'>"
+        f"      <span class='slider-title'>최근 N일</span>"
+        f"      <input type='range' id='window-days-range' min='1' max='{n_max}' value='{n_default}'>"
+        f"      <input type='number' id='window-days-num' min='1' max='{n_max}' value='{n_default}' aria-label='N (일)'>"
+        f"      <span class='slider-hint'>(수집 범위: {n_max}일)</span>"
+        f"    </label>"
+        f"    <label class='slider-label'>"
+        f"      <span class='slider-title'>기준 커밋수 K</span>"
+        f"      <input type='range' id='commit-k-range' min='1' max='{k_max}' value='{k_default}'>"
+        f"      <input type='number' id='commit-k-num' min='1' max='{k_max}' value='{k_default}' aria-label='K (커밋수)'>"
+        f"      <span class='slider-hint'>커밋 < K = 공통부, ≥ K = 가변부</span>"
+        f"    </label>"
+        f"  </div>"
+        f"  <div class='partition-chips' aria-label='공통/가변 토글'>"
+        f"    <span class='axis-label'>변경 빈도:</span>"
+        f"    <button type='button' class='chip on partition-chip' data-part='commons' style='--c:#3aa55d'>"
+        f"      <span class='dot' aria-hidden='true'></span>"
+        f"      <span class='chip-label'>공통부</span>"
+        f"      <em class='chip-count' data-part-count='commons'>0</em>"
+        f"    </button>"
+        f"    <button type='button' class='chip on partition-chip' data-part='variants' style='--c:#d65a5a'>"
+        f"      <span class='dot' aria-hidden='true'></span>"
+        f"      <span class='chip-label'>가변부</span>"
+        f"      <em class='chip-count' data-part-count='variants'>0</em>"
+        f"    </button>"
+        f"    <button type='button' class='chip on partition-chip' data-part='untracked' style='--c:#9aa5b1'>"
+        f"      <span class='dot' aria-hidden='true'></span>"
+        f"      <span class='chip-label'>git-미분류</span>"
+        f"      <em class='chip-count' data-part-count='untracked'>0</em>"
+        f"    </button>"
+        f"    <button type='button' class='chip-toggle-all' id='partition-toggle-all'>전체 토글</button>"
+        f"  </div>"
+        f"  {repo_table}"
+        f"  {warnings_html}"
+        f"</section>"
+    )
+
+
 def _render_verification(stats: Optional[dict]) -> str:
     if stats:
         return (
@@ -366,6 +508,106 @@ h2 { margin: 0 0 0.6em; font-size: 1.05em; color: #374151; }
   cursor: pointer; font-family: inherit;
 }
 .chip-toggle-all:hover { background: var(--hover); color: var(--text); }
+
+/* axis 라벨 (카테고리/변경 빈도 시각 그룹핑) */
+.axis-label {
+  font-size: 0.78em; color: var(--muted); font-weight: 500;
+  margin-right: 0.4em; align-self: center;
+}
+
+/* git-controls (슬라이더 + 파티션 칩 + 경고) */
+.git-controls {
+  max-width: 1400px; margin: 1em auto;
+  padding: 0.8em 1em; background: var(--panel);
+  border: 1px solid var(--border); border-radius: 8px;
+  display: flex; flex-direction: column; gap: 0.7em;
+}
+.git-controls .slider-row {
+  display: flex; flex-wrap: wrap; gap: 1.2em; align-items: center;
+}
+.slider-label {
+  display: inline-flex; align-items: center; gap: 0.5em;
+  font-size: 0.88em;
+}
+.slider-title {
+  color: var(--muted); font-weight: 500; min-width: 90px;
+}
+.slider-label input[type=range] { width: 200px; }
+.slider-label input[type=number] {
+  width: 64px; padding: 2px 4px; font-size: 0.9em;
+  border: 1px solid var(--border); border-radius: 4px; font-family: inherit;
+}
+.slider-hint { color: var(--muted); font-size: 0.78em; }
+.partition-chips {
+  display: flex; flex-wrap: wrap; gap: 0.5em; align-items: center;
+}
+.partition-chip {
+  /* 카테고리 칩과 동일한 .chip 클래스 재활용 — 추가 스타일 불필요 */
+}
+.git-warnings, .git-repos {
+  font-size: 0.85em; background: var(--hover);
+  border-radius: 6px; padding: 0.5em 0.8em;
+}
+.git-warnings summary, .git-repos summary {
+  cursor: pointer; font-weight: 500; color: #b45309;
+}
+.git-repos summary { color: var(--accent); }
+.git-warnings ul { margin: 0.5em 0 0; padding-left: 1.4em; }
+.git-warnings li { color: #92400e; }
+.git-shallow {
+  display: inline-block; padding: 0 6px; border-radius: 8px;
+  background: #fef3c7; color: #92400e; font-size: 0.7em; font-weight: 600;
+  margin-left: 6px;
+}
+
+/* 파일 detail의 git history 패널 */
+.git-history { margin-top: 1.2em; }
+.git-history h3 {
+  margin: 0 0 0.5em; font-size: 0.95em; color: #374151;
+  display: flex; align-items: center; gap: 0.5em;
+}
+.git-history-summary {
+  font-size: 0.82em; color: var(--muted); font-weight: 400;
+}
+.git-history-empty {
+  color: var(--muted); font-size: 0.85em; margin: 0.5em 0;
+  font-style: italic;
+}
+.commit-list {
+  max-height: 400px; overflow-y: auto;
+  border: 1px solid var(--border); border-radius: 6px;
+}
+.commit-row {
+  display: grid;
+  grid-template-columns: max-content max-content max-content 1fr;
+  gap: 0.6em; padding: 4px 8px;
+  border-bottom: 1px solid var(--border);
+  font-size: 0.82em;
+  align-items: center;
+}
+.commit-row:last-child { border-bottom: none; }
+.commit-row.in-window { background: #ecfdf5; }
+.commit-row.in-window .commit-date { color: #047857; font-weight: 600; }
+.commit-row.out-window { opacity: 0.55; }
+.commit-row .commit-hash {
+  font-family: ui-monospace, monospace; font-size: 0.92em; color: var(--muted);
+}
+.commit-row .commit-date {
+  font-family: ui-monospace, monospace; font-size: 0.85em;
+}
+.commit-row .commit-author { color: #6366f1; font-size: 0.82em; }
+.commit-row .commit-subject { word-break: break-word; }
+.commit-row .commit-rename {
+  display: block; font-size: 0.8em; color: #b45309;
+  margin-top: 2px;
+}
+.partition-pill {
+  display: inline-block; padding: 1px 8px; border-radius: 10px;
+  font-size: 0.78em; font-weight: 600; color: #fff;
+}
+.partition-commons { background: #3aa55d; }
+.partition-variants { background: #d65a5a; }
+.partition-untracked { background: #9aa5b1; }
 
 /* 대시보드 */
 .dashboard-grid {
@@ -504,7 +746,81 @@ _JS = r"""
   const COLORS = JSON.parse(colorsEl.textContent);
   const ALL_CATS = Object.keys(COLORS);
 
-  const activeCategories = new Set(ALL_CATS);
+  const GIT = data.git_analysis || null;
+  const COMMIT_POOL = data.commit_pool || {};
+  const GIT_ACTIVE = GIT !== null;
+  // 분석 시점 고정 (브라우저 시간 X). 슬라이더는 이 시점 기준 N일 윈도우.
+  const NOW_MS = GIT_ACTIVE ? new Date(GIT.generated_at).getTime() : 0;
+  const ALL_PARTS = ['commons', 'variants', 'untracked'];
+
+  const STORAGE_KEY = 'classifier:state';
+
+  const state = {
+    activeCategories: new Set(ALL_CATS),
+    activePartitions: new Set(ALL_PARTS),
+    windowDays: GIT_ACTIVE ? GIT.default_window_days : 30,
+    commitK: GIT_ACTIVE ? GIT.default_commit_threshold : 5,
+  };
+
+  // 저장된 상태 복원
+  try {
+    const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) || '{}');
+    if (Array.isArray(saved.activeCategories)) {
+      state.activeCategories = new Set(saved.activeCategories.filter(c => ALL_CATS.includes(c)));
+      if (state.activeCategories.size === 0) state.activeCategories = new Set(ALL_CATS);
+    }
+    if (Array.isArray(saved.activePartitions)) {
+      state.activePartitions = new Set(saved.activePartitions.filter(p => ALL_PARTS.includes(p)));
+      if (state.activePartitions.size === 0) state.activePartitions = new Set(ALL_PARTS);
+    }
+    if (GIT_ACTIVE) {
+      if (typeof saved.windowDays === 'number'
+          && saved.windowDays >= 1 && saved.windowDays <= GIT.collection_window_days) {
+        state.windowDays = saved.windowDays;
+      }
+      if (typeof saved.commitK === 'number' && saved.commitK >= 1) {
+        state.commitK = saved.commitK;
+      }
+    }
+  } catch (e) { /* 무시 */ }
+
+  function persistState() {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify({
+        activeCategories: [...state.activeCategories],
+        activePartitions: [...state.activePartitions],
+        windowDays: state.windowDays,
+        commitK: state.commitK,
+      }));
+    } catch (e) { /* quota 초과 등 */ }
+  }
+
+  // 파일별 partition 계산 (commits=null → untracked, []=commons, count<K=commons, ≥K=variants)
+  // truncated=true이면 윈도우 내 commits.length가 K 이상인지가 부정확할 수 있어
+  // count >= K이면 보수적으로 variants로 단정 (실제로는 더 많을 수 있음).
+  function computePartition(file) {
+    if (!GIT_ACTIVE) return 'untracked';
+    if (!file.commits || file.repo_id == null) return 'untracked';
+    const cutoff = NOW_MS - state.windowDays * 86400000;
+    let inWindow = 0;
+    for (const h of file.commits) {
+      const meta = COMMIT_POOL[h];
+      if (!meta) continue;
+      const t = new Date(meta.date).getTime();
+      if (t >= cutoff) inWindow++;
+    }
+    if (file.truncated && inWindow >= state.commitK) return 'variants';
+    return inWindow < state.commitK ? 'commons' : 'variants';
+  }
+
+  // 모든 파일의 partition을 fileMeta에 캐싱 (트리 isVisible/배지에서 재참조).
+  function recomputeAllPartitions() {
+    for (const f of (data.files || [])) {
+      f._partition = computePartition(f);
+    }
+  }
+
+  const activeCategories = state.activeCategories;
   // path → 노드 객체. 위임 핸들러가 path로 노드를 O(1) 조회.
   const nodeIndex = new Map();
   let selectedPath = null;
@@ -551,29 +867,61 @@ _JS = r"""
     }
   }
 
-  // 카테고리 카운트 누적 (한 번만 — 카테고리 토글에 영향 없음)
+  // 카테고리 [+ 파티션] 카운트 누적.
+  // GIT_ACTIVE면 키는 "Category|partition" (예: "Source|commons"),
+  // 아니면 그냥 "Category". 슬라이더 변경 시 재호출 필요.
   function computeCounts(node) {
     if (node.type === 'file') {
-      return { [node.fileMeta.category]: 1 };
+      const cat = node.fileMeta.category;
+      if (GIT_ACTIVE) {
+        const part = node.fileMeta._partition || 'untracked';
+        return { [cat + '|' + part]: 1 };
+      }
+      return { [cat]: 1 };
     }
     const counts = {};
     for (const child of node.children.values()) {
       const childCounts = computeCounts(child);
-      for (const [cat, n] of Object.entries(childCounts)) {
-        counts[cat] = (counts[cat] || 0) + n;
+      for (const [k, n] of Object.entries(childCounts)) {
+        counts[k] = (counts[k] || 0) + n;
       }
     }
     node.counts = counts;
     return counts;
   }
 
-  // 활성 카테고리 기준 가시 여부
+  // 디렉토리 노드의 카테고리별 합계 (배지 표시용 — 활성 파티션 합산).
+  function categoryBadgeCount(node, cat) {
+    if (!GIT_ACTIVE) return node.counts[cat] || 0;
+    let total = 0;
+    for (const part of state.activePartitions) {
+      total += node.counts[cat + '|' + part] || 0;
+    }
+    return total;
+  }
+
+  // 활성 카테고리 + 파티션 기준 가시 여부 (직교 필터)
   function isVisible(node) {
     if (node.type === 'file') {
-      return activeCategories.has(node.fileMeta.category);
+      if (!state.activeCategories.has(node.fileMeta.category)) return false;
+      if (GIT_ACTIVE) {
+        const part = node.fileMeta._partition || 'untracked';
+        if (!state.activePartitions.has(part)) return false;
+      }
+      return true;
     }
-    for (const cat of Object.keys(node.counts)) {
-      if (activeCategories.has(cat) && node.counts[cat] > 0) return true;
+    // 폴더: 자식 중 보이는 게 하나라도 있는지 (lazy 카운트)
+    if (GIT_ACTIVE) {
+      for (const cat of state.activeCategories) {
+        for (const part of state.activePartitions) {
+          const key = cat + '|' + part;
+          if ((node.counts[key] || 0) > 0) return true;
+        }
+      }
+      return false;
+    }
+    for (const cat of state.activeCategories) {
+      if ((node.counts[cat] || 0) > 0) return true;
     }
     return false;
   }
@@ -581,6 +929,26 @@ _JS = r"""
   function compareNodes(a, b) {
     if (a.type !== b.type) return a.type === 'dir' ? -1 : 1;
     return a.name.localeCompare(b.name);
+  }
+
+  function partitionLabel(part) {
+    if (part === 'commons') return '공통부';
+    if (part === 'variants') return '가변부';
+    return 'git-미분류';
+  }
+
+  // 파티션 칩 카운트 갱신 (현재 슬라이더 값 기준 전체 파일 분포)
+  function updatePartitionChipCounts() {
+    if (!GIT_ACTIVE) return;
+    const counts = { commons: 0, variants: 0, untracked: 0 };
+    for (const f of (data.files || [])) {
+      const p = f._partition || 'untracked';
+      counts[p] = (counts[p] || 0) + 1;
+    }
+    document.querySelectorAll('[data-part-count]').forEach(el => {
+      const k = el.dataset.partCount;
+      el.textContent = counts[k] || 0;
+    });
   }
 
   // 렌더 — 트리 영역 전체를 갈아끼움 (카테고리 토글 시).
@@ -629,14 +997,15 @@ _JS = r"""
       const badges = document.createElement('span');
       badges.className = 'tree-badges';
       for (const cat of ALL_CATS) {
-        if (!activeCategories.has(cat)) continue;
-        const n = node.counts[cat] || 0;
+        if (!state.activeCategories.has(cat)) continue;
+        const n = categoryBadgeCount(node, cat);
         if (n === 0) continue;
         const b = document.createElement('span');
         b.className = 'badge';
         b.style.setProperty('--c', COLORS[cat]);
         b.textContent = n;
         b.title = cat + ': ' + n + '개';
+        b.dataset.cat = cat;
         badges.appendChild(b);
       }
       row.appendChild(badges);
@@ -656,6 +1025,15 @@ _JS = r"""
       name.className = 'tree-name file';
       name.textContent = node.name;
       row.appendChild(name);
+
+      if (GIT_ACTIVE) {
+        const part = node.fileMeta._partition || 'untracked';
+        const pp = document.createElement('span');
+        pp.className = 'partition-pill partition-' + part;
+        pp.textContent = partitionLabel(part);
+        pp.dataset.part = part;
+        row.appendChild(pp);
+      }
 
       if ((node.fileMeta.tags || []).indexOf('needs-review') !== -1) {
         const t = document.createElement('span');
@@ -774,7 +1152,127 @@ _JS = r"""
       appendRow(dl, '태그', tagsWrap);
     }
 
+    // GIT_ACTIVE이면 partition도 표시
+    if (GIT_ACTIVE) {
+      const part = fileMeta._partition || 'untracked';
+      const pp = document.createElement('span');
+      pp.className = 'partition-pill partition-' + part;
+      pp.textContent = partitionLabel(part);
+      appendRow(dl, '변경 빈도', pp);
+      if (fileMeta.repo_id) {
+        appendRow(dl, 'Git repo', textNode(fileMeta.repo_id, 'code'));
+      }
+    }
+
     panel.appendChild(dl);
+
+    // Git history 섹션
+    if (GIT_ACTIVE) {
+      panel.appendChild(renderGitHistory(fileMeta));
+    }
+  }
+
+  function renderGitHistory(fileMeta) {
+    const wrap = document.createElement('div');
+    wrap.className = 'git-history';
+
+    const h3 = document.createElement('h3');
+    h3.textContent = 'Git History ';
+    const summary = document.createElement('span');
+    summary.className = 'git-history-summary';
+    h3.appendChild(summary);
+    wrap.appendChild(h3);
+
+    if (!fileMeta.commits) {
+      // null = untracked (매핑 안 됨 또는 git 트래킹 안 됨)
+      const p = document.createElement('p');
+      p.className = 'git-history-empty';
+      p.textContent = '이 파일은 git에 트래킹되지 않거나 매핑된 repo가 없습니다.';
+      wrap.appendChild(p);
+      summary.textContent = '(untracked)';
+      return wrap;
+    }
+    if (fileMeta.commits.length === 0) {
+      const p = document.createElement('p');
+      p.className = 'git-history-empty';
+      p.textContent = '수집 윈도우(' + GIT.collection_window_days + '일) 내 커밋이 없습니다.';
+      wrap.appendChild(p);
+      summary.textContent = '(0 커밋)';
+      return wrap;
+    }
+
+    const cutoff = NOW_MS - state.windowDays * 86400000;
+    let inWindow = 0;
+    for (const h of fileMeta.commits) {
+      const meta = COMMIT_POOL[h];
+      if (!meta) continue;
+      if (new Date(meta.date).getTime() >= cutoff) inWindow++;
+    }
+
+    summary.textContent =
+      '(' + fileMeta.commits.length + '개 중 윈도우 내 ' + inWindow + '개, ' +
+      '기준 K=' + state.commitK + ')';
+
+    if (fileMeta.truncated) {
+      const t = document.createElement('p');
+      t.className = 'git-history-empty';
+      t.textContent = '주의: 최신 ' + fileMeta.commits.length + '개 커밋만 보유 (이전 history는 절단됨).';
+      wrap.appendChild(t);
+    }
+
+    if (inWindow === 0) {
+      const t = document.createElement('p');
+      t.className = 'git-history-empty';
+      t.textContent = '최근 ' + state.windowDays + '일 윈도우 내 변경 없음 — 아래는 그 이전 history입니다.';
+      wrap.appendChild(t);
+    }
+
+    const list = document.createElement('div');
+    list.className = 'commit-list';
+    const renameByHash = {};
+    for (const rh of (fileMeta.rename_history || [])) {
+      renameByHash[rh.hash] = rh.from;
+    }
+
+    for (const h of fileMeta.commits) {
+      const meta = COMMIT_POOL[h];
+      if (!meta) continue;
+      const ts = new Date(meta.date).getTime();
+      const inWin = ts >= cutoff;
+      const row = document.createElement('div');
+      row.className = 'commit-row ' + (inWin ? 'in-window' : 'out-window');
+
+      const hashEl = document.createElement('span');
+      hashEl.className = 'commit-hash';
+      hashEl.textContent = h;
+      row.appendChild(hashEl);
+
+      const dateEl = document.createElement('span');
+      dateEl.className = 'commit-date';
+      dateEl.textContent = (meta.date || '').slice(0, 10);
+      dateEl.title = meta.date || '';
+      row.appendChild(dateEl);
+
+      const authorEl = document.createElement('span');
+      authorEl.className = 'commit-author';
+      authorEl.textContent = meta.author || '';
+      row.appendChild(authorEl);
+
+      const subjEl = document.createElement('span');
+      subjEl.className = 'commit-subject';
+      subjEl.textContent = meta.subject || '';
+      if (renameByHash[h]) {
+        const ren = document.createElement('span');
+        ren.className = 'commit-rename';
+        ren.textContent = '← 이전 경로: ' + renameByHash[h];
+        subjEl.appendChild(ren);
+      }
+      row.appendChild(subjEl);
+
+      list.appendChild(row);
+    }
+    wrap.appendChild(list);
+    return wrap;
   }
 
   function appendRow(dl, label, valueNode) {
@@ -793,37 +1291,138 @@ _JS = r"""
     return el;
   }
 
-  // 칩 토글
+  // 칩 토글 (카테고리 + 파티션 공통 핸들러)
+  function refreshCategoryChipUI() {
+    document.querySelectorAll('.chip[data-cat]').forEach(chip => {
+      if (state.activeCategories.has(chip.dataset.cat)) {
+        chip.classList.add('on'); chip.classList.remove('off');
+      } else {
+        chip.classList.remove('on'); chip.classList.add('off');
+      }
+    });
+  }
+
+  function refreshPartitionChipUI() {
+    document.querySelectorAll('.chip[data-part]').forEach(chip => {
+      if (state.activePartitions.has(chip.dataset.part)) {
+        chip.classList.add('on'); chip.classList.remove('off');
+      } else {
+        chip.classList.remove('on'); chip.classList.add('off');
+      }
+    });
+  }
+
   function setupChips() {
     document.querySelectorAll('.chip[data-cat]').forEach(chip => {
       chip.addEventListener('click', () => {
         const cat = chip.dataset.cat;
-        if (activeCategories.has(cat)) {
-          activeCategories.delete(cat);
-          chip.classList.add('off');
-          chip.classList.remove('on');
-        } else {
-          activeCategories.add(cat);
-          chip.classList.remove('off');
-          chip.classList.add('on');
-        }
+        if (state.activeCategories.has(cat)) state.activeCategories.delete(cat);
+        else state.activeCategories.add(cat);
+        refreshCategoryChipUI();
         renderTree();
+        persistState();
       });
     });
 
     document.getElementById('toggle-all').addEventListener('click', () => {
-      const allOn = activeCategories.size === ALL_CATS.length;
-      activeCategories.clear();
-      if (!allOn) ALL_CATS.forEach(c => activeCategories.add(c));
-      document.querySelectorAll('.chip[data-cat]').forEach(chip => {
-        if (activeCategories.has(chip.dataset.cat)) {
-          chip.classList.add('on'); chip.classList.remove('off');
-        } else {
-          chip.classList.remove('on'); chip.classList.add('off');
-        }
-      });
+      const allOn = state.activeCategories.size === ALL_CATS.length;
+      state.activeCategories.clear();
+      if (!allOn) ALL_CATS.forEach(c => state.activeCategories.add(c));
+      refreshCategoryChipUI();
       renderTree();
+      persistState();
     });
+
+    if (!GIT_ACTIVE) return;
+
+    document.querySelectorAll('.chip[data-part]').forEach(chip => {
+      chip.addEventListener('click', () => {
+        const p = chip.dataset.part;
+        if (state.activePartitions.has(p)) state.activePartitions.delete(p);
+        else state.activePartitions.add(p);
+        refreshPartitionChipUI();
+        renderTree();
+        persistState();
+      });
+    });
+
+    const partAll = document.getElementById('partition-toggle-all');
+    if (partAll) {
+      partAll.addEventListener('click', () => {
+        const allOn = state.activePartitions.size === ALL_PARTS.length;
+        state.activePartitions.clear();
+        if (!allOn) ALL_PARTS.forEach(p => state.activePartitions.add(p));
+        refreshPartitionChipUI();
+        renderTree();
+        persistState();
+      });
+    }
+  }
+
+  // 슬라이더 (range + number 동기화) + 디바운스 100ms
+  function setupSliders() {
+    if (!GIT_ACTIVE) return;
+    const wRange = document.getElementById('window-days-range');
+    const wNum = document.getElementById('window-days-num');
+    const kRange = document.getElementById('commit-k-range');
+    const kNum = document.getElementById('commit-k-num');
+    if (!wRange || !kRange) return;
+
+    // 초기값 복원
+    wRange.value = state.windowDays;
+    wNum.value = state.windowDays;
+    kRange.value = state.commitK;
+    kNum.value = state.commitK;
+
+    let timer = null;
+    function schedule() {
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        timer = null;
+        recomputeAllPartitions();
+        // counts는 partition을 포함하므로 재계산
+        computeCounts(treeRoot);
+        updatePartitionChipCounts();
+        renderTree();
+        if (selectedPath) {
+          const node = nodeIndex.get(selectedPath);
+          if (node && node.type === 'file') {
+            const row = document.querySelector('.tree-row.selected');
+            selectFile(node.fileMeta, row || document.createElement('div'));
+          }
+        }
+      }, 100);
+    }
+
+    function syncN(val) {
+      const v = clamp(parseInt(val, 10) || 1, 1, parseInt(wRange.max, 10));
+      state.windowDays = v;
+      wRange.value = v;
+      wNum.value = v;
+      schedule();
+    }
+    function syncK(val) {
+      const v = clamp(parseInt(val, 10) || 1, 1, parseInt(kRange.max, 10));
+      state.commitK = v;
+      kRange.value = v;
+      kNum.value = v;
+      schedule();
+    }
+
+    wRange.addEventListener('input', e => syncN(e.target.value));
+    wNum.addEventListener('input', e => syncN(e.target.value));
+    kRange.addEventListener('input', e => syncK(e.target.value));
+    kNum.addEventListener('input', e => syncK(e.target.value));
+
+    // 슬라이더 'change'(놓는 순간)에 영구 저장
+    wRange.addEventListener('change', persistState);
+    wNum.addEventListener('change', persistState);
+    kRange.addEventListener('change', persistState);
+    kNum.addEventListener('change', persistState);
+  }
+
+  function clamp(n, lo, hi) {
+    return Math.min(Math.max(n, lo), hi);
   }
 
   // 트리/상세 패널 사이 splitter 드래그.
@@ -869,10 +1468,15 @@ _JS = r"""
   }
 
   // 부트스트랩
+  recomputeAllPartitions();
   const treeRoot = buildTree(data.files || []);
   computeCounts(treeRoot);
   indexAndInitExpansion(treeRoot, -1);
+  refreshCategoryChipUI();
+  refreshPartitionChipUI();
+  updatePartitionChipCounts();
   setupChips();
+  setupSliders();
   setupTreeDelegation();
   setupSplitter();
   renderTree();
@@ -893,8 +1497,11 @@ __HEADER_META__
 </header>
 
 <section class="category-chips" aria-label="카테고리 토글">
+  <span class="axis-label">분류 카테고리:</span>
   __CHIPS__
 </section>
+
+__GIT_CONTROLS__
 
 <section class="dashboard">
 __DASHBOARD__

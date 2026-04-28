@@ -22,6 +22,7 @@ from models import (
     ClassificationResult,
     Confidence,
     FileMetadata,
+    GitCommit,
     LLMProviderConfig,
 )
 from progress import ProgressDisplay
@@ -125,6 +126,138 @@ class TestBuildJson:
         cfg.llm.model = "gpt-4o"
         data = _build_json([], "/proj", cfg, None)
         assert data["llm_provider"] == {"provider": "openai", "model": "gpt-4o"}
+
+    def test_git_meta_omitted_when_none(self, tmp_path):
+        """git_meta=None이면 git_analysis/commit_pool 키 자체가 없어야 한다 (옛 sample-output 호환)."""
+        cfg = _make_app_config(tmp_path)
+        data = _build_json([], "/proj", cfg, None, git_meta=None)
+        assert "git_analysis" not in data
+        assert "commit_pool" not in data
+        assert "repo_id" not in data["files"][0] if data["files"] else True
+
+    def test_git_meta_embedded_when_provided(self, tmp_path):
+        cfg = _make_app_config(tmp_path)
+        meta = {
+            "generated_at": "2026-04-28T00:00:00+00:00",
+            "collection_window_days": 365,
+            "default_window_days": 30,
+            "default_commit_threshold": 5,
+            "repos": [],
+            "warnings": [],
+            "untracked_count": 0,
+            "git_unavailable": False,
+        }
+        data = _build_json([], "/proj", cfg, None, git_meta=meta)
+        assert data["git_analysis"] == meta
+        assert data["commit_pool"] == {}
+
+    def test_files_have_git_fields_when_git_active(self, tmp_path):
+        cfg = _make_app_config(tmp_path)
+        # 매핑되어 트래킹된 파일 (commits 있음)
+        fm_a = FileMetadata("a.py", "a.py", ".py", 10, [], "", False)
+        fm_a.git_commits = [
+            GitCommit("abc1234", "2026-04-20T10:00:00+00:00", "Alice", "fix"),
+            GitCommit("def5678", "2026-04-15T10:00:00+00:00", "Bob", "refactor"),
+        ]
+        fm_a.repo_id = "repo0"
+
+        # 매핑됐으나 윈도우 내 변경 없음 (commits=[])
+        fm_b = FileMetadata("b.py", "b.py", ".py", 10, [], "", False)
+        fm_b.git_commits = []
+        fm_b.repo_id = "repo0"
+
+        # 매핑 안 됨 (commits=None)
+        fm_c = FileMetadata("c.py", "c.py", ".py", 10, [], "", False)
+
+        results = [
+            ClassificationResult(fm_a, Category.SOURCE, Confidence.HIGH,
+                                  ClassificationMethod.RULE_EXTENSION, "x"),
+            ClassificationResult(fm_b, Category.SOURCE, Confidence.HIGH,
+                                  ClassificationMethod.RULE_EXTENSION, "x"),
+            ClassificationResult(fm_c, Category.SOURCE, Confidence.HIGH,
+                                  ClassificationMethod.RULE_EXTENSION, "x"),
+        ]
+
+        data = _build_json(results, "/proj", cfg, None,
+                           git_meta={"generated_at": "x", "collection_window_days": 30,
+                                     "default_window_days": 30, "default_commit_threshold": 5,
+                                     "repos": [], "warnings": [], "untracked_count": 1,
+                                     "git_unavailable": False})
+        files_by_path = {f["path"]: f for f in data["files"]}
+
+        # a.py: 2 커밋 → hash 배열로 직렬화
+        assert files_by_path["a.py"]["repo_id"] == "repo0"
+        assert files_by_path["a.py"]["commits"] == ["abc1234", "def5678"]
+
+        # b.py: 빈 리스트 (윈도우 외 commons 후보)
+        assert files_by_path["b.py"]["commits"] == []
+        assert files_by_path["b.py"]["repo_id"] == "repo0"
+
+        # c.py: None (untracked) — 빈 리스트와 의미적으로 구분
+        assert files_by_path["c.py"]["commits"] is None
+        assert files_by_path["c.py"]["repo_id"] is None
+
+        # commit_pool에 hash 메타가 들어가 있어야 함
+        assert "abc1234" in data["commit_pool"]
+        assert data["commit_pool"]["abc1234"]["author"] == "Alice"
+        assert data["commit_pool"]["abc1234"]["subject"] == "fix"
+        assert "def5678" in data["commit_pool"]
+
+    def test_commit_pool_dedups_shared_commits(self, tmp_path):
+        """같은 커밋이 두 파일에 등장해도 commit_pool에는 한 번만 들어가야 한다."""
+        cfg = _make_app_config(tmp_path)
+        shared = GitCommit("aaa1111", "2026-04-20T10:00:00+00:00", "Alice", "shared")
+        fm_a = FileMetadata("a.py", "a.py", ".py", 10, [], "", False)
+        fm_a.git_commits = [shared]
+        fm_a.repo_id = "repo0"
+        fm_b = FileMetadata("b.py", "b.py", ".py", 10, [], "", False)
+        fm_b.git_commits = [shared]
+        fm_b.repo_id = "repo0"
+        results = [
+            ClassificationResult(fm_a, Category.SOURCE, Confidence.HIGH,
+                                  ClassificationMethod.RULE_EXTENSION, ""),
+            ClassificationResult(fm_b, Category.SOURCE, Confidence.HIGH,
+                                  ClassificationMethod.RULE_EXTENSION, ""),
+        ]
+        data = _build_json(results, "/proj", cfg, None,
+                           git_meta={"generated_at": "x", "collection_window_days": 30,
+                                     "default_window_days": 30, "default_commit_threshold": 5,
+                                     "repos": [], "warnings": [], "untracked_count": 0,
+                                     "git_unavailable": False})
+        assert len(data["commit_pool"]) == 1
+        assert "aaa1111" in data["commit_pool"]
+
+    def test_rename_history_serialized(self, tmp_path):
+        cfg = _make_app_config(tmp_path)
+        fm = FileMetadata("new/foo.py", "foo.py", ".py", 10, [], "new", False)
+        fm.git_commits = [
+            GitCommit("ren1111", "2026-04-20T10:00:00+00:00", "Alice",
+                      "rename", rename_from="old/foo.py"),
+            GitCommit("nor2222", "2026-04-19T10:00:00+00:00", "Alice", "edit"),
+        ]
+        fm.repo_id = "repo0"
+        result = ClassificationResult(fm, Category.SOURCE, Confidence.HIGH,
+                                       ClassificationMethod.RULE_EXTENSION, "")
+        data = _build_json([result], "/proj", cfg, None,
+                           git_meta={"generated_at": "x", "collection_window_days": 30,
+                                     "default_window_days": 30, "default_commit_threshold": 5,
+                                     "repos": [], "warnings": [], "untracked_count": 0,
+                                     "git_unavailable": False})
+        f = data["files"][0]
+        assert f["rename_history"] == [{"hash": "ren1111", "from": "old/foo.py"}]
+
+    def test_truncated_flag_serialized(self, tmp_path):
+        cfg = _make_app_config(tmp_path)
+        fm = FileMetadata("hot.py", "hot.py", ".py", 10, [], "", False,
+                           git_commits=[], repo_id="repo0", git_truncated=True)
+        result = ClassificationResult(fm, Category.SOURCE, Confidence.HIGH,
+                                       ClassificationMethod.RULE_EXTENSION, "")
+        data = _build_json([result], "/proj", cfg, None,
+                           git_meta={"generated_at": "x", "collection_window_days": 30,
+                                     "default_window_days": 30, "default_commit_threshold": 5,
+                                     "repos": [], "warnings": [], "untracked_count": 0,
+                                     "git_unavailable": False})
+        assert data["files"][0]["truncated"] is True
 
 
 # ─────────────────────────────────────────────────────────
@@ -283,6 +416,100 @@ class TestBuildHtml:
         assert ".explorer" in html_out
         assert "flex: 0 0" in html_out  # tree-panel의 고정 폭 flex-basis
         assert "splitter.dragging" in html_out or ".splitter.dragging" in html_out
+
+    def test_git_controls_section_omitted_when_no_git_meta(self, tmp_path):
+        """git_meta=None이면 슬라이더/파티션 칩 인스턴스가 HTML body에 없어야 한다 (기존 sample-output 호환).
+        (CSS 셀렉터 .git-controls와 JS 코드는 항상 들어 있지만 DOM 요소 자체는 없어야 한다.)
+        """
+        cfg = _make_app_config(tmp_path)
+        data = _build_json([], "/proj", cfg, None, git_meta=None)
+        html_out = _build_html(data)
+        assert "class='git-controls'" not in html_out
+        # 실제 슬라이더/칩 DOM 요소
+        assert "id='window-days-range'" not in html_out
+        assert "data-part='commons'" not in html_out
+        assert "data-part='variants'" not in html_out
+
+    def test_git_controls_section_present_with_git_meta(self, tmp_path):
+        """git_meta가 있으면 슬라이더 2개 + 파티션 칩 3개 + 토글 버튼이 렌더된다."""
+        cfg = _make_app_config(tmp_path)
+        meta = {
+            "generated_at": "2026-04-28T00:00:00+00:00",
+            "collection_window_days": 365,
+            "default_window_days": 30,
+            "default_commit_threshold": 5,
+            "repos": [{"id": "repo0", "path": ".", "branch": "main",
+                       "resolved_ref": "abc1234 (main)", "shallow": False,
+                       "commit_count": 12}],
+            "warnings": [],
+            "untracked_count": 0,
+            "git_unavailable": False,
+        }
+        data = _build_json([], "/proj", cfg, None, git_meta=meta)
+        html_out = _build_html(data)
+
+        # 슬라이더 2개 + 숫자 입력 동기화 (HTML은 작은따옴표 사용)
+        assert "id='window-days-range'" in html_out
+        assert "id='window-days-num'" in html_out
+        assert "id='commit-k-range'" in html_out
+        assert "id='commit-k-num'" in html_out
+        assert "max='365'" in html_out  # collection_window_days
+        assert "value='30'" in html_out  # default_window_days
+
+        # 파티션 칩 3개
+        assert "data-part='commons'" in html_out
+        assert "data-part='variants'" in html_out
+        assert "data-part='untracked'" in html_out
+
+        # 칩 라벨 (한글)
+        assert "공통부" in html_out
+        assert "가변부" in html_out
+        assert "git-미분류" in html_out
+
+        # 카테고리 칩과 파티션 칩 시각 분리 라벨
+        assert "분류 카테고리" in html_out
+        assert "변경 빈도" in html_out
+
+        # repo 메타가 details 안에 표시
+        assert "abc1234 (main)" in html_out
+
+    def test_git_controls_warnings_rendered(self, tmp_path):
+        cfg = _make_app_config(tmp_path)
+        meta = {
+            "generated_at": "2026-04-28T00:00:00+00:00",
+            "collection_window_days": 365,
+            "default_window_days": 30,
+            "default_commit_threshold": 5,
+            "repos": [],
+            "warnings": ["repo0: shallow clone — 분석 결과가 누락될 수 있음"],
+            "untracked_count": 0,
+            "git_unavailable": False,
+        }
+        data = _build_json([], "/proj", cfg, None, git_meta=meta)
+        html_out = _build_html(data)
+        assert "shallow clone" in html_out
+        assert "git-warnings" in html_out
+
+    def test_js_includes_partition_and_slider_logic(self, tmp_path):
+        """JS에 computePartition + 슬라이더 핸들러 + GIT_ACTIVE 분기가 포함된다."""
+        cfg = _make_app_config(tmp_path)
+        meta = {
+            "generated_at": "2026-04-28T00:00:00+00:00",
+            "collection_window_days": 365,
+            "default_window_days": 30,
+            "default_commit_threshold": 5,
+            "repos": [], "warnings": [], "untracked_count": 0, "git_unavailable": False,
+        }
+        data = _build_json([], "/proj", cfg, None, git_meta=meta)
+        html_out = _build_html(data)
+        assert "computePartition" in html_out
+        assert "recomputeAllPartitions" in html_out
+        assert "setupSliders" in html_out
+        assert "GIT_ACTIVE" in html_out
+        # 디바운스 (100ms)
+        assert "setTimeout" in html_out
+        # localStorage 키
+        assert "classifier:state" in html_out
 
     def test_js_uses_event_delegation_and_lazy_render(self, tmp_path):
         """노드별 click 리스너가 아니라 위임 + lazy render."""
