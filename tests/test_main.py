@@ -44,6 +44,23 @@ class TestBuildParser:
         assert args.include_ignored is True
         assert args.verbose is True
 
+    def test_git_flags_parsed(self):
+        parser = build_parser()
+        args = parser.parse_args([
+            "/proj", "--skip-git",
+            "--git-window-days", "60", "--git-commit-threshold", "10",
+        ])
+        assert args.skip_git is True
+        assert args.git_window_days == 60
+        assert args.git_commit_threshold == 10
+
+    def test_git_flags_default_to_none_or_false(self):
+        parser = build_parser()
+        args = parser.parse_args(["/proj"])
+        assert args.skip_git is False
+        assert args.git_window_days is None
+        assert args.git_commit_threshold is None
+
 
 # ─────────────────────────────────────────────────────────
 # init-config
@@ -236,6 +253,95 @@ class TestRunClaudeCliProvider:
         data = json.loads((out / "classification-result.json").read_text(encoding="utf-8"))
         assert data["llm_provider"]["provider"] == "claude_cli"
         assert data["llm_provider"]["model"] == "claude-sonnet-4-5"
+
+
+class TestRunGitAnalysis:
+    def test_skip_git_does_not_call_analyzer(self, tmp_path):
+        proj = tmp_path / "proj"
+        proj.mkdir()
+        (proj / "Makefile").write_bytes(b"all:\n")
+
+        out = tmp_path / "out"
+        cfg_path = Path(__file__).resolve().parent.parent / "config_default.yaml"
+        args = build_parser().parse_args([
+            str(proj), "-c", str(cfg_path), "-o", str(out),
+            "--skip-llm", "--skip-git",
+        ])
+        with patch("main.analyze_git_files") as mock_git:
+            code = run(args)
+        assert code == 0
+        mock_git.assert_not_called()
+
+        data = json.loads((out / "classification-result.json").read_text(encoding="utf-8"))
+        assert "git_analysis" not in data
+
+    def test_git_analysis_runs_when_config_active(self, tmp_path):
+        """설정에 git_analysis.enabled + repos가 있으면 analyzer가 호출되어야 한다."""
+        proj = tmp_path / "proj"
+        proj.mkdir()
+        (proj / "Makefile").write_bytes(b"all:\n")
+
+        out = tmp_path / "out"
+        # config_default.yaml을 베이스로 git_analysis 활성화한 임시 yaml 작성
+        base_cfg = (Path(__file__).resolve().parent.parent / "config_default.yaml").read_text("utf-8")
+        # enabled: false → enabled: true, repos: [] → 단일 매핑
+        modified = base_cfg.replace(
+            "git_analysis:\n  enabled: false                          # repos가 비어 있으면 사실상 비활성\n  repos: []",
+            "git_analysis:\n  enabled: true\n  repos:\n    - path: \".\"\n      repo_root: \".\"\n      branch: null",
+        )
+        custom_cfg = tmp_path / "cfg.yaml"
+        custom_cfg.write_text(modified, encoding="utf-8")
+
+        args = build_parser().parse_args([
+            str(proj), "-c", str(custom_cfg), "-o", str(out),
+            "--skip-llm",
+        ])
+        called: list = []
+        def mock_analyze(files, root, gcfg, progress, logger):
+            called.append((root, gcfg))
+            return {
+                "generated_at": "2026-04-28T00:00:00+00:00",
+                "collection_window_days": 365,
+                "default_window_days": 30,
+                "default_commit_threshold": 5,
+                "repos": [],
+                "warnings": [],
+                "untracked_count": 1,
+                "git_unavailable": True,
+            }
+        with patch("main.analyze_git_files", side_effect=mock_analyze):
+            code = run(args)
+        assert code == 0
+        assert len(called) == 1
+
+        data = json.loads((out / "classification-result.json").read_text(encoding="utf-8"))
+        assert "git_analysis" in data
+        assert data["git_analysis"]["git_unavailable"] is True
+
+    def test_git_analyzer_exception_does_not_break_pipeline(self, tmp_path):
+        """git_analyzer가 예외를 던져도 분류는 정상 완료되어야 한다 (요구사항 9: 조용히 fallback)."""
+        proj = tmp_path / "proj"
+        proj.mkdir()
+        (proj / "Makefile").write_bytes(b"all:\n")
+
+        out = tmp_path / "out"
+        base_cfg = (Path(__file__).resolve().parent.parent / "config_default.yaml").read_text("utf-8")
+        modified = base_cfg.replace(
+            "git_analysis:\n  enabled: false                          # repos가 비어 있으면 사실상 비활성\n  repos: []",
+            "git_analysis:\n  enabled: true\n  repos:\n    - path: \".\"\n      repo_root: \".\"",
+        )
+        custom_cfg = tmp_path / "cfg.yaml"
+        custom_cfg.write_text(modified, encoding="utf-8")
+
+        args = build_parser().parse_args([
+            str(proj), "-c", str(custom_cfg), "-o", str(out), "--skip-llm",
+        ])
+        with patch("main.analyze_git_files", side_effect=RuntimeError("boom")):
+            code = run(args)
+        assert code == 0  # 분류는 성공
+        data = json.loads((out / "classification-result.json").read_text(encoding="utf-8"))
+        # git_meta=None이므로 키 없음
+        assert "git_analysis" not in data
 
 
 class TestMainEntryPoint:

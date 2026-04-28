@@ -26,6 +26,7 @@ def ensure_utf8_streams() -> None:
 
 from collector import collect_files
 from config_loader import AppConfig, get_default_config_path, load_config
+from git_analyzer import analyze_files as analyze_git_files
 from llm_classifier import classify_by_llm, verify_path_classifications
 from llm_providers import create_provider
 from logger import setup_logging
@@ -54,6 +55,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--batch-size", type=int, default=None, help="배치 크기")
     parser.add_argument("--include-ignored", action="store_true",
                         help="무시 디렉토리 포함")
+    parser.add_argument("--skip-git", action="store_true",
+                        help="git history 분석 건너뛰기")
+    parser.add_argument("--git-window-days", type=int, default=None,
+                        help="HTML 슬라이더 N의 초기값 (default_window_days 오버라이드)")
+    parser.add_argument("--git-commit-threshold", type=int, default=None,
+                        help="HTML 슬라이더 K의 초기값 (default_commit_threshold 오버라이드)")
     parser.add_argument("--verbose", action="store_true", help="상세 모드")
     parser.add_argument("--init-config", action="store_true",
                         help="기본 설정 파일 생성 후 종료")
@@ -65,6 +72,7 @@ def _cli_overrides(args: argparse.Namespace) -> dict:
         "verbose": args.verbose,
         "skip_llm": args.skip_llm,
         "skip_verify": args.skip_verify,
+        "skip_git": args.skip_git,
         "include_ignored": args.include_ignored,
         "project_root": args.project_root or "",
     }
@@ -72,6 +80,10 @@ def _cli_overrides(args: argparse.Namespace) -> dict:
         val = getattr(args, key.replace("-", "_"))
         if val is not None:
             overrides[key] = val
+    if args.git_window_days is not None:
+        overrides["git_window_days"] = args.git_window_days
+    if args.git_commit_threshold is not None:
+        overrides["git_commit_threshold"] = args.git_commit_threshold
     return overrides
 
 
@@ -128,6 +140,20 @@ def run(args: argparse.Namespace) -> int:
     if not files:
         print("분류할 파일이 없습니다.", file=sys.stderr)
         return 0
+
+    # 1.5. Git history 분석 (설정에 매핑이 있고 --skip-git이 아닐 때만)
+    git_meta: Optional[dict] = None
+    if config.git_analysis.is_active and not config.skip_git:
+        try:
+            git_meta = analyze_git_files(
+                files, str(project_root), config.git_analysis, progress, logger,
+            )
+        except Exception as e:  # noqa: BLE001 — git 실패는 절대 분류를 막아선 안 됨
+            logger.warning("git_analyzer 예외 흡수: %s", e)
+            git_meta = None
+    else:
+        logger.info("git_analysis 비활성 (skip_git=%s, is_active=%s)",
+                    config.skip_git, config.git_analysis.is_active)
 
     # 2. 룰 분류
     progress.section("Rule-based classification")
@@ -204,6 +230,7 @@ def run(args: argparse.Namespace) -> int:
     progress.section("Generating reports")
     generate_report(
         all_results, str(project_root), config, verification_stats, progress, logger,
+        git_meta=git_meta,
     )
 
     # 7. 요약
