@@ -44,6 +44,15 @@ class ClassificationMethod(Enum):
     LLM_RETRY = "llm:retry"
 
 
+@dataclass(frozen=True)
+class GitCommit:
+    hash: str
+    date: str
+    author: str
+    subject: str
+    rename_from: Optional[str] = None
+
+
 @dataclass
 class FileMetadata:
     path: str
@@ -53,6 +62,9 @@ class FileMetadata:
     preview_lines: list[str]
     directory: str
     is_binary: bool
+    git_commits: Optional[list[GitCommit]] = None
+    repo_id: Optional[str] = None
+    git_truncated: bool = False
 
 
 @dataclass

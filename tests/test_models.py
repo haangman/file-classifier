@@ -8,6 +8,7 @@ from models import (
     ClassificationResult,
     Confidence,
     FileMetadata,
+    GitCommit,
     LLMProviderConfig,
 )
 
@@ -69,6 +70,62 @@ class TestFileMetadata:
         )
         assert fm.path == "src/main.py"
         assert fm.is_binary is False
+
+    def test_git_fields_default_to_none_and_false(self):
+        """git_commits/repo_id 기본값이 None이어야 untracked와 commons를 의미적으로 구분 가능."""
+        fm = FileMetadata("a.py", "a.py", ".py", 10, [], "", False)
+        assert fm.git_commits is None
+        assert fm.repo_id is None
+        assert fm.git_truncated is False
+
+    def test_git_commits_post_injection_works(self):
+        """git_analyzer는 사후에 git_commits를 인플레이스 주입한다."""
+        fm = FileMetadata("a.py", "a.py", ".py", 10, [], "", False)
+        commits = [GitCommit("abc1234", "2026-04-20T10:00:00+00:00", "Foo", "fix")]
+        fm.git_commits = commits
+        fm.repo_id = "repo0"
+        fm.git_truncated = True
+        assert fm.git_commits == commits
+        assert fm.repo_id == "repo0"
+        assert fm.git_truncated is True
+
+    def test_empty_git_commits_distinguishable_from_none(self):
+        """commits=[] (윈도우 외 commons)와 commits=None (untracked)을 구분해야 한다."""
+        fm_commons = FileMetadata("a.py", "a.py", ".py", 10, [], "", False,
+                                   git_commits=[], repo_id="repo0")
+        fm_untracked = FileMetadata("b.py", "b.py", ".py", 10, [], "", False,
+                                     git_commits=None, repo_id=None)
+        assert fm_commons.git_commits == []
+        assert fm_commons.git_commits is not None
+        assert fm_untracked.git_commits is None
+
+
+class TestGitCommit:
+    def test_required_fields(self):
+        c = GitCommit(
+            hash="abc1234",
+            date="2026-04-20T10:00:00+09:00",
+            author="Foo",
+            subject="fix bug",
+        )
+        assert c.hash == "abc1234"
+        assert c.rename_from is None
+
+    def test_rename_from_optional(self):
+        c = GitCommit("abc1234", "2026-04-20T10:00:00+00:00", "Foo", "rename",
+                      rename_from="old/path.py")
+        assert c.rename_from == "old/path.py"
+
+    def test_frozen(self):
+        """frozen dataclass — commit pool에서 hashable & 의도치 않은 변경 방지."""
+        c = GitCommit("abc1234", "2026-04-20T10:00:00+00:00", "Foo", "fix")
+        with pytest.raises(Exception):
+            c.hash = "different"  # type: ignore
+
+    def test_equality_for_pool_dedup(self):
+        c1 = GitCommit("abc1234", "2026-04-20T10:00:00+00:00", "Foo", "fix")
+        c2 = GitCommit("abc1234", "2026-04-20T10:00:00+00:00", "Foo", "fix")
+        assert c1 == c2
 
 
 class TestClassificationResult:
