@@ -61,6 +61,25 @@ class ProgressDisplay:
             f"[{self._elapsed()}]"
         )
 
+    # ─── Git 분석 ───
+    def start_git_analysis(self, repo_count: int, file_count: int) -> None:
+        self._write(f"🔍 Git analysis: scanning {repo_count} repo(s), {file_count} files...")
+
+    def update_git_repo(self, repo_idx: int, total_repos: int,
+                        repo_path: str, commit_count: int) -> None:
+        self._write(f"  └─ repo {repo_idx}/{total_repos} ({repo_path}) — {commit_count} commits")
+
+    def complete_git_analysis(self, matched: int, untracked: int,
+                              warnings: int, elapsed: Optional[float] = None) -> None:
+        elapsed_text = f"{elapsed:.1f}s" if elapsed is not None else self._elapsed()
+        self._write(
+            f"✅ Git analysis: {matched} matched, {untracked} untracked, "
+            f"{warnings} warning(s) [{elapsed_text}]"
+        )
+
+    def show_git_warning(self, message: str) -> None:
+        self._write(f"⚠️  {message}")
+
     # ─── 룰 분류 ───
     def complete_rules(self, high_count: int, medium_count: int,
                        unmatched_count: int, total: int) -> None:
