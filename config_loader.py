@@ -68,6 +68,32 @@ class RuleConfig:
 
 
 @dataclass
+class RepoMapping:
+    """폴더 → git repo 매핑. path와 repo_root 모두 프로젝트 루트 기준 POSIX 상대경로."""
+    path: str
+    repo_root: str
+    branch: Optional[str] = None
+
+
+@dataclass
+class GitAnalysisConfig:
+    enabled: bool = False
+    repos: list[RepoMapping] = field(default_factory=list)
+    collection_window_days: int = 365
+    default_window_days: int = 30
+    default_commit_threshold: int = 5
+    max_commits_per_file: int = 500
+    no_merges: bool = True
+    first_parent: bool = False
+    per_repo_timeout_seconds: int = 60
+    parallel_workers: int = 4
+
+    @property
+    def is_active(self) -> bool:
+        return self.enabled and len(self.repos) > 0
+
+
+@dataclass
 class AppConfig:
     llm: LLMProviderConfig
     collector: CollectorConfig
@@ -76,8 +102,10 @@ class AppConfig:
     rules: RuleConfig
     output: OutputConfig
     logging: LoggingConfig
+    git_analysis: GitAnalysisConfig = field(default_factory=GitAnalysisConfig)
     skip_llm: bool = False
     skip_verify: bool = False
+    skip_git: bool = False
     verbose: bool = False
     project_root: str = ""
     config_path: str = ""
@@ -144,6 +172,8 @@ def load_config(yaml_path: str, cli_overrides: Optional[dict] = None) -> AppConf
         # 카테고리 이름 검증 (오타 방지)
         Category.from_string(name)
 
+    git_cfg = _parse_git_analysis(raw.get("git_analysis"))
+
     overrides = cli_overrides or {}
     app_cfg = AppConfig(
         llm=llm_cfg,
@@ -153,8 +183,10 @@ def load_config(yaml_path: str, cli_overrides: Optional[dict] = None) -> AppConf
         rules=rules_cfg,
         output=output_cfg,
         logging=logging_cfg,
+        git_analysis=git_cfg,
         skip_llm=bool(overrides.get("skip_llm", False)),
         skip_verify=bool(overrides.get("skip_verify", False)),
+        skip_git=bool(overrides.get("skip_git", False)),
         verbose=bool(overrides.get("verbose", False)),
         project_root=str(overrides.get("project_root", "")),
         config_path=str(path.resolve()),
@@ -164,6 +196,15 @@ def load_config(yaml_path: str, cli_overrides: Optional[dict] = None) -> AppConf
         app_cfg.output.directory = str(overrides["output"])
     if overrides.get("include_ignored"):
         app_cfg.collector.skip_ignored_directories = False
+    if overrides.get("git_window_days") is not None:
+        app_cfg.git_analysis.default_window_days = int(overrides["git_window_days"])
+        if app_cfg.git_analysis.default_window_days > app_cfg.git_analysis.collection_window_days:
+            raise ValueError(
+                f"--git-window-days({app_cfg.git_analysis.default_window_days}) > "
+                f"collection_window_days({app_cfg.git_analysis.collection_window_days})"
+            )
+    if overrides.get("git_commit_threshold") is not None:
+        app_cfg.git_analysis.default_commit_threshold = int(overrides["git_commit_threshold"])
 
     return app_cfg
 
@@ -254,6 +295,85 @@ def _resolve_llm_config(raw: dict, cli_overrides: Optional[dict]) -> LLMProvider
         retry_batch_size=int(retry_batch_size),
         max_retries=max_retries,
         retry_base_delay=retry_base_delay,
+    )
+
+
+def _normalize_repo_path(p: str) -> str:
+    """프로젝트 루트 기준 POSIX 상대경로로 정규화. 절대경로 허용 안 함(설정 파일은 상대경로 컨벤션)."""
+    s = str(p).strip()
+    if not s:
+        return "."
+    s = s.replace("\\", "/")
+    if s.startswith("./"):
+        s = s[2:]
+    if s.endswith("/") and len(s) > 1:
+        s = s.rstrip("/")
+    return s or "."
+
+
+def _parse_git_analysis(raw: Any) -> GitAnalysisConfig:
+    """git_analysis 섹션 파싱. 섹션 자체가 없거나 None이면 기본값(disabled)."""
+    if raw is None:
+        return GitAnalysisConfig()
+    if not isinstance(raw, dict):
+        raise ValueError(f"git_analysis 섹션은 매핑이어야 함: {raw!r}")
+
+    enabled = bool(raw.get("enabled", False))
+    raw_repos = raw.get("repos", []) or []
+    if not isinstance(raw_repos, list):
+        raise ValueError(f"git_analysis.repos는 리스트여야 함: {raw_repos!r}")
+
+    repos: list[RepoMapping] = []
+    seen_paths: set[str] = set()
+    for entry in raw_repos:
+        if not isinstance(entry, dict):
+            raise ValueError(f"git_analysis.repos 항목은 dict여야 함: {entry!r}")
+        path = entry.get("path")
+        if path is None:
+            raise ValueError(f"git_analysis.repos 항목에 path 필요: {entry!r}")
+        repo_root = entry.get("repo_root", path)
+        norm_path = _normalize_repo_path(path)
+        if norm_path in seen_paths:
+            raise ValueError(f"git_analysis.repos에 중복된 path: {norm_path}")
+        seen_paths.add(norm_path)
+        branch = entry.get("branch")
+        repos.append(RepoMapping(
+            path=norm_path,
+            repo_root=_normalize_repo_path(repo_root),
+            branch=str(branch) if branch else None,
+        ))
+
+    collection_window = int(raw.get("collection_window_days", 365))
+    default_window = int(raw.get("default_window_days", 30))
+    if default_window < 1:
+        raise ValueError("git_analysis.default_window_days는 1 이상이어야 함")
+    if collection_window < 1:
+        raise ValueError("git_analysis.collection_window_days는 1 이상이어야 함")
+    if default_window > collection_window:
+        raise ValueError(
+            f"git_analysis.default_window_days({default_window})는 "
+            f"collection_window_days({collection_window}) 이하여야 함"
+        )
+
+    threshold = int(raw.get("default_commit_threshold", 5))
+    if threshold < 1:
+        raise ValueError("git_analysis.default_commit_threshold는 1 이상이어야 함")
+
+    max_commits = int(raw.get("max_commits_per_file", 500))
+    if max_commits < 1:
+        raise ValueError("git_analysis.max_commits_per_file는 1 이상이어야 함")
+
+    return GitAnalysisConfig(
+        enabled=enabled,
+        repos=repos,
+        collection_window_days=collection_window,
+        default_window_days=default_window,
+        default_commit_threshold=threshold,
+        max_commits_per_file=max_commits,
+        no_merges=bool(raw.get("no_merges", True)),
+        first_parent=bool(raw.get("first_parent", False)),
+        per_repo_timeout_seconds=int(raw.get("per_repo_timeout_seconds", 60)),
+        parallel_workers=max(1, int(raw.get("parallel_workers", 4))),
     )
 
 

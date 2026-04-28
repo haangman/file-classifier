@@ -11,8 +11,12 @@ import pytest
 from config_loader import (
     AppConfig,
     CollectorConfig,
+    GitAnalysisConfig,
     PathRule,
+    RepoMapping,
     RuleConfig,
+    _normalize_repo_path,
+    _parse_git_analysis,
     _parse_rules,
     _resolve_llm_config,
     _validate_yaml,
@@ -283,6 +287,144 @@ class TestLoadConfig:
         docs_rule = next((r for r in cfg.rules.path if r.pattern == "docs/"), None)
         assert docs_rule is not None
         assert ".py" in docs_rule.exclude_extensions
+
+
+class TestParseGitAnalysis:
+    def test_missing_section_returns_disabled_default(self):
+        cfg = _parse_git_analysis(None)
+        assert isinstance(cfg, GitAnalysisConfig)
+        assert cfg.enabled is False
+        assert cfg.repos == []
+        assert cfg.is_active is False
+
+    def test_repos_empty_means_inactive_even_if_enabled(self):
+        cfg = _parse_git_analysis({"enabled": True, "repos": []})
+        assert cfg.enabled is True
+        assert cfg.is_active is False  # repos 비면 비활성
+
+    def test_basic_repo_mapping_parses(self):
+        cfg = _parse_git_analysis({
+            "enabled": True,
+            "repos": [
+                {"path": ".", "repo_root": ".", "branch": "main"},
+                {"path": "frontend/", "repo_root": "frontend/", "branch": None},
+            ],
+        })
+        assert cfg.is_active is True
+        assert len(cfg.repos) == 2
+        assert cfg.repos[0].path == "."
+        assert cfg.repos[0].branch == "main"
+        assert cfg.repos[1].path == "frontend"  # 후행 / 제거
+        assert cfg.repos[1].branch is None
+
+    def test_path_normalization(self):
+        cfg = _parse_git_analysis({
+            "enabled": True,
+            "repos": [
+                {"path": "./sub/dir/", "repo_root": "sub\\dir"},
+            ],
+        })
+        # 선두 ./, 후행 /, 백슬래시 모두 정규화
+        assert cfg.repos[0].path == "sub/dir"
+        assert cfg.repos[0].repo_root == "sub/dir"
+
+    def test_duplicate_path_raises(self):
+        with pytest.raises(ValueError, match="중복된 path"):
+            _parse_git_analysis({
+                "enabled": True,
+                "repos": [
+                    {"path": "frontend/"},
+                    {"path": "frontend"},  # 정규화 후 동일
+                ],
+            })
+
+    def test_default_window_exceeds_collection_raises(self):
+        with pytest.raises(ValueError, match="이하여야 함"):
+            _parse_git_analysis({
+                "enabled": True,
+                "repos": [{"path": "."}],
+                "collection_window_days": 30,
+                "default_window_days": 60,
+            })
+
+    def test_zero_threshold_raises(self):
+        with pytest.raises(ValueError, match="default_commit_threshold"):
+            _parse_git_analysis({
+                "enabled": True,
+                "repos": [{"path": "."}],
+                "default_commit_threshold": 0,
+            })
+
+    def test_repo_without_path_raises(self):
+        with pytest.raises(ValueError, match="path 필요"):
+            _parse_git_analysis({"enabled": True, "repos": [{"repo_root": "."}]})
+
+    def test_repo_root_defaults_to_path(self):
+        cfg = _parse_git_analysis({
+            "enabled": True,
+            "repos": [{"path": "frontend/"}],
+        })
+        assert cfg.repos[0].repo_root == "frontend"
+
+    def test_options_have_defaults(self):
+        cfg = _parse_git_analysis({"enabled": True, "repos": [{"path": "."}]})
+        assert cfg.collection_window_days == 365
+        assert cfg.default_window_days == 30
+        assert cfg.default_commit_threshold == 5
+        assert cfg.max_commits_per_file == 500
+        assert cfg.no_merges is True
+        assert cfg.first_parent is False
+        assert cfg.per_repo_timeout_seconds == 60
+        assert cfg.parallel_workers == 4
+
+    def test_parallel_workers_at_least_one(self):
+        cfg = _parse_git_analysis({
+            "enabled": True,
+            "repos": [{"path": "."}],
+            "parallel_workers": 0,
+        })
+        assert cfg.parallel_workers == 1
+
+
+class TestNormalizeRepoPath:
+    def test_empty_returns_dot(self):
+        assert _normalize_repo_path("") == "."
+        assert _normalize_repo_path("   ") == "."
+
+    def test_strip_leading_dot_slash(self):
+        assert _normalize_repo_path("./foo") == "foo"
+
+    def test_strip_trailing_slash(self):
+        assert _normalize_repo_path("foo/") == "foo"
+
+    def test_keeps_root(self):
+        assert _normalize_repo_path(".") == "."
+        assert _normalize_repo_path("./") == "."
+
+    def test_backslash_to_forward(self):
+        assert _normalize_repo_path("foo\\bar") == "foo/bar"
+
+
+class TestLoadConfigGitOverrides:
+    def test_skip_git_cli_override(self, tmp_path):
+        cfg_path = _write(tmp_path, "cfg.yaml", MINIMAL_YAML)
+        cfg = load_config(str(cfg_path), {"skip_git": True})
+        assert cfg.skip_git is True
+
+    def test_git_window_days_cli_override(self, tmp_path):
+        cfg_path = _write(tmp_path, "cfg.yaml", MINIMAL_YAML + "\ngit_analysis:\n  enabled: true\n  repos:\n    - path: .\n  collection_window_days: 365\n  default_window_days: 30\n")
+        cfg = load_config(str(cfg_path), {"git_window_days": 90})
+        assert cfg.git_analysis.default_window_days == 90
+
+    def test_git_window_days_exceeds_collection_raises(self, tmp_path):
+        cfg_path = _write(tmp_path, "cfg.yaml", MINIMAL_YAML + "\ngit_analysis:\n  enabled: true\n  repos:\n    - path: .\n  collection_window_days: 30\n  default_window_days: 10\n")
+        with pytest.raises(ValueError, match="collection_window_days"):
+            load_config(str(cfg_path), {"git_window_days": 100})
+
+    def test_git_commit_threshold_cli_override(self, tmp_path):
+        cfg_path = _write(tmp_path, "cfg.yaml", MINIMAL_YAML + "\ngit_analysis:\n  enabled: true\n  repos:\n    - path: .\n")
+        cfg = load_config(str(cfg_path), {"git_commit_threshold": 20})
+        assert cfg.git_analysis.default_commit_threshold == 20
 
 
 class TestGetDefaultConfigPath:

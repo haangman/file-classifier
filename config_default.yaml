@@ -428,6 +428,35 @@ rules:
     - "# Code generated"
 
 # -----------------------------------------------------------------------------
+# Git history 기반 공통부/가변부 분석 (선택 — repos 비어 있으면 자동 비활성)
+#
+# 동작:
+#   - 각 파일의 git history를 수집하여 JSON 레포트에 임베드한다.
+#   - HTML 레포트의 슬라이더(N일, 기준 커밋수 K)로 클라이언트사이드에서 실시간 분류:
+#       commits_in_window < K  →  공통부
+#       commits_in_window >= K →  가변부
+#       매핑 없음/git 트래킹 안 됨 → git-미분류
+#   - git 명령 없음/repo 접근 실패는 조용히 fallback (분류 자체는 항상 성공).
+# -----------------------------------------------------------------------------
+git_analysis:
+  enabled: false                          # repos가 비어 있으면 사실상 비활성
+  repos: []                               # 예시:
+    # - path: "."                          # 프로젝트 루트 기준 폴더 (POSIX)
+    #   repo_root: "."                     # .git이 있는 위치
+    #   branch: null                       # null이면 현재 HEAD
+    # - path: "frontend/"
+    #   repo_root: "frontend/"
+    #   branch: "main"
+  collection_window_days: 365             # 수집 범위 (HTML 슬라이더의 max)
+  default_window_days: 30                 # 슬라이더 N의 초기값
+  default_commit_threshold: 5             # 슬라이더 K의 초기값
+  max_commits_per_file: 500               # 페이로드 안전장치 (최신 N개만 보존)
+  no_merges: true                         # 머지 커밋 제외
+  first_parent: false                     # main의 first-parent만 (기본 off)
+  per_repo_timeout_seconds: 60            # repo별 git log 타임아웃
+  parallel_workers: 4                     # repo별 ThreadPoolExecutor
+
+# -----------------------------------------------------------------------------
 # 출력 설정
 # -----------------------------------------------------------------------------
 output:
