@@ -937,11 +937,13 @@ _JS = r"""
     return 'git-미분류';
   }
 
-  // 파티션 칩 카운트 갱신 (현재 슬라이더 값 기준 전체 파일 분포)
+  // 파티션 칩 카운트 갱신.
+  // 활성 카테고리에 속한 파일만 집계 (카테고리 토글에 따라 동적으로 변함).
   function updatePartitionChipCounts() {
     if (!GIT_ACTIVE) return;
     const counts = { commons: 0, variants: 0, untracked: 0 };
     for (const f of (data.files || [])) {
+      if (!state.activeCategories.has(f.category)) continue;
       const p = f._partition || 'untracked';
       counts[p] = (counts[p] || 0) + 1;
     }
@@ -1319,6 +1321,7 @@ _JS = r"""
         if (state.activeCategories.has(cat)) state.activeCategories.delete(cat);
         else state.activeCategories.add(cat);
         refreshCategoryChipUI();
+        updatePartitionChipCounts();  // 활성 카테고리만 집계하므로 갱신
         renderTree();
         persistState();
       });
@@ -1329,6 +1332,7 @@ _JS = r"""
       state.activeCategories.clear();
       if (!allOn) ALL_CATS.forEach(c => state.activeCategories.add(c));
       refreshCategoryChipUI();
+      updatePartitionChipCounts();
       renderTree();
       persistState();
     });

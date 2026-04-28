@@ -490,6 +490,43 @@ class TestBuildHtml:
         assert "shallow clone" in html_out
         assert "git-warnings" in html_out
 
+    def test_partition_chip_counts_reflect_active_categories(self, tmp_path):
+        """파티션 칩 카운트는 활성 카테고리에 속한 파일만 집계한다.
+        JS 단위 테스트 어려우니 (1) 카운트 함수가 activeCategories를 참조하고
+        (2) 카테고리 토글 핸들러가 그 함수를 호출하는지 정적 검사로 가드.
+        """
+        cfg = _make_app_config(tmp_path)
+        meta = {
+            "generated_at": "2026-04-28T00:00:00+00:00",
+            "collection_window_days": 365,
+            "default_window_days": 30,
+            "default_commit_threshold": 5,
+            "repos": [], "warnings": [], "untracked_count": 0, "git_unavailable": False,
+        }
+        data = _build_json([], "/proj", cfg, None, git_meta=meta)
+        html_out = _build_html(data)
+
+        # updatePartitionChipCounts 함수 본문 추출 후 검증
+        marker = "function updatePartitionChipCounts"
+        idx = html_out.index(marker)
+        # 함수 끝(그 다음 } 닫힘)까지 충분한 범위
+        body = html_out[idx:idx + 800]
+        assert "state.activeCategories.has(f.category)" in body, \
+            "파티션 카운트가 활성 카테고리로 필터링되어야 한다"
+
+        # 카테고리 칩 클릭 핸들러가 updatePartitionChipCounts를 호출해야 한다.
+        # ('.chip[data-cat]'를 다루는 곳 중 click 핸들러 등록부 = setupChips 안)
+        setup_idx = html_out.index("function setupChips")
+        cat_chip_block = html_out[setup_idx:setup_idx + 1500]
+        assert "addEventListener('click'" in cat_chip_block
+        assert "updatePartitionChipCounts()" in cat_chip_block, \
+            "카테고리 토글 시 파티션 카운트가 갱신되어야 한다"
+
+        # toggle-all 핸들러도 마찬가지
+        toggle_all_idx = html_out.index("getElementById('toggle-all')")
+        toggle_all_block = html_out[toggle_all_idx:toggle_all_idx + 800]
+        assert "updatePartitionChipCounts()" in toggle_all_block
+
     def test_js_includes_partition_and_slider_logic(self, tmp_path):
         """JS에 computePartition + 슬라이더 핸들러 + GIT_ACTIVE 분기가 포함된다."""
         cfg = _make_app_config(tmp_path)
