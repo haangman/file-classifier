@@ -4,16 +4,20 @@
 - 파일명/확장자/파일명 패턴 매칭 → high
 - 경로 매칭 → medium (exclude_extensions 적용)
 - 미매칭 → unclassified
+
+신 형식: 카테고리 리스트를 평탄화하여 매칭. 매처 종류별 우선순위
+(filename → filename_pattern → extension → path)는 유지하고, 같은 매처
+안에서는 카테고리 순서가 우선.
 """
 
 from __future__ import annotations
 
 import logging
+import re
 from typing import Optional
 
-from config_loader import PathRule, RuleConfig
+from config_loader import CategoryDefinition, PathRule, RuleMeta
 from models import (
-    Category,
     ClassificationMethod,
     ClassificationResult,
     Confidence,
@@ -24,67 +28,70 @@ from progress import ProgressDisplay
 
 def classify_by_rules(
     files: list[FileMetadata],
-    config: RuleConfig,
+    categories: list[CategoryDefinition],
+    rule_meta: RuleMeta,
     progress: ProgressDisplay,
     logger: logging.Logger,
 ) -> tuple[list[ClassificationResult], list[ClassificationResult], list[FileMetadata]]:
     """룰 기반 분류. (high, medium, unclassified) 반환."""
+    flat = _flatten_rules(categories)
+
     high: list[ClassificationResult] = []
     medium: list[ClassificationResult] = []
     unclassified: list[FileMetadata] = []
 
     for f in files:
         # a. 파일명 정확 일치 → HIGH
-        match = _classify_by_filename(f, config.filename)
+        match = _classify_by_filename(f, flat["filenames"])
         if match is not None:
-            cat, reason = match
+            cat_name, reason = match
             result = ClassificationResult(
-                file=f, category=cat, confidence=Confidence.HIGH,
+                file=f, category=cat_name, confidence=Confidence.HIGH,
                 method=ClassificationMethod.RULE_FILENAME, reason=reason,
             )
-            _check_generated_tag(result, config.generated_code_patterns, logger)
+            _check_generated_tag(result, rule_meta.generated_code_patterns, logger)
             high.append(result)
-            logger.debug(f"[MATCH] {f.path} → {cat.value} (rule:filename, 정확 일치)")
+            logger.debug(f"[MATCH] {f.path} → {cat_name} (rule:filename, 정확 일치)")
             continue
 
         # b. 파일명 패턴 → HIGH
-        match = _classify_by_filename_pattern(f, config.filename_pattern)
+        match = _classify_by_filename_pattern(f, flat["filename_patterns"])
         if match is not None:
-            cat, reason = match
+            cat_name, reason = match
             result = ClassificationResult(
-                file=f, category=cat, confidence=Confidence.HIGH,
+                file=f, category=cat_name, confidence=Confidence.HIGH,
                 method=ClassificationMethod.RULE_FILENAME_PATTERN, reason=reason,
             )
-            _check_generated_tag(result, config.generated_code_patterns, logger)
+            _check_generated_tag(result, rule_meta.generated_code_patterns, logger)
             high.append(result)
-            logger.debug(f"[MATCH] {f.path} → {cat.value} (rule:filename_pattern, {reason})")
+            logger.debug(f"[MATCH] {f.path} → {cat_name} (rule:filename_pattern, {reason})")
             continue
 
         # c. 확장자 → HIGH
-        match = _classify_by_extension(f, config.extension)
+        match = _classify_by_extension(f, flat["extensions"])
         if match is not None:
-            cat, reason = match
+            cat_name, reason = match
             result = ClassificationResult(
-                file=f, category=cat, confidence=Confidence.HIGH,
+                file=f, category=cat_name, confidence=Confidence.HIGH,
                 method=ClassificationMethod.RULE_EXTENSION, reason=reason,
             )
-            _check_generated_tag(result, config.generated_code_patterns, logger)
+            _check_generated_tag(result, rule_meta.generated_code_patterns, logger)
             high.append(result)
-            logger.debug(f"[MATCH] {f.path} → {cat.value} (rule:extension, {f.extension})")
+            logger.debug(f"[MATCH] {f.path} → {cat_name} (rule:extension, {f.extension})")
             continue
 
         # d. 경로 → MEDIUM (exclude_extensions 적용)
-        match = _classify_by_path(f, config.path, logger)
+        match = _classify_by_path(f, flat["paths"], logger)
         if match is not None:
-            cat, reason = match
+            cat_name, reason = match
             result = ClassificationResult(
-                file=f, category=cat, confidence=Confidence.MEDIUM,
+                file=f, category=cat_name, confidence=Confidence.MEDIUM,
                 method=ClassificationMethod.RULE_PATH, reason=reason,
             )
-            _check_generated_tag(result, config.generated_code_patterns, logger)
+            _check_generated_tag(result, rule_meta.generated_code_patterns, logger)
             medium.append(result)
             logger.debug(
-                f"[MATCH] {f.path} → {cat.value} (rule:path, {reason}) [medium]"
+                f"[MATCH] {f.path} → {cat_name} (rule:path, {reason}) [medium]"
             )
             continue
 
@@ -102,12 +109,51 @@ def classify_by_rules(
 
 
 # ─────────────────────────────────────────────────────────
+# 내부 — 카테고리 리스트를 평탄한 룰 lookup으로 변환
+# ─────────────────────────────────────────────────────────
+
+def _flatten_rules(categories: list[CategoryDefinition]) -> dict:
+    """카테고리별 룰을 매처별 평탄 구조로 변환.
+
+    같은 키(예: 같은 filename)가 여러 카테고리에 등장하면 **첫 카테고리 우선**.
+    filename_patterns/paths는 list 순서대로 평가되며 카테고리 순서를 보존.
+
+    반환:
+      filenames: dict[filename, category_name]
+      extensions: dict[extension, category_name]
+      filename_patterns: list[(re.Pattern, category_name)]
+      paths: list[(PathRule, category_name)]
+    """
+    filenames: dict[str, str] = {}
+    extensions: dict[str, str] = {}
+    filename_patterns: list[tuple[re.Pattern, str]] = []
+    paths: list[tuple[PathRule, str]] = []
+
+    for c in categories:
+        for fname in c.rules.filenames:
+            filenames.setdefault(fname, c.spec.name)
+        for ext in c.rules.extensions:
+            extensions.setdefault(ext, c.spec.name)
+        for regex in c.rules.filename_patterns:
+            filename_patterns.append((regex, c.spec.name))
+        for p in c.rules.paths:
+            paths.append((p, c.spec.name))
+
+    return {
+        "filenames": filenames,
+        "extensions": extensions,
+        "filename_patterns": filename_patterns,
+        "paths": paths,
+    }
+
+
+# ─────────────────────────────────────────────────────────
 # 내부 매처
 # ─────────────────────────────────────────────────────────
 
 def _classify_by_filename(
-    file: FileMetadata, rules: dict[str, Category]
-) -> Optional[tuple[Category, str]]:
+    file: FileMetadata, rules: dict[str, str]
+) -> Optional[tuple[str, str]]:
     cat = rules.get(file.filename)
     if cat is None:
         return None
@@ -115,17 +161,17 @@ def _classify_by_filename(
 
 
 def _classify_by_filename_pattern(
-    file: FileMetadata, rules: list
-) -> Optional[tuple[Category, str]]:
-    for regex, category in rules:
+    file: FileMetadata, rules: list[tuple[re.Pattern, str]]
+) -> Optional[tuple[str, str]]:
+    for regex, cat in rules:
         if regex.match(file.filename):
-            return category, f"패턴 '{regex.pattern}'"
+            return cat, f"패턴 '{regex.pattern}'"
     return None
 
 
 def _classify_by_extension(
-    file: FileMetadata, rules: dict[str, Category]
-) -> Optional[tuple[Category, str]]:
+    file: FileMetadata, rules: dict[str, str]
+) -> Optional[tuple[str, str]]:
     cat = rules.get(file.extension)
     if cat is None:
         return None
@@ -134,32 +180,28 @@ def _classify_by_extension(
 
 def _classify_by_path(
     file: FileMetadata,
-    path_rules: list[PathRule],
+    path_rules: list[tuple[PathRule, str]],
     logger: logging.Logger,
-) -> Optional[tuple[Category, str]]:
+) -> Optional[tuple[str, str]]:
     """경로 룰을 순서대로 적용. exclude_extensions에 해당하면 해당 룰 건너뜀.
 
-    매칭은 **디렉토리 경계**에서만 일어난다. path를 앞에 `/`를 붙여 감싼 뒤
-    패턴 앞에도 `/`를 붙여 부분 문자열 매칭을 하므로, 경계 없이 단어가 이어지는
-    경우(예: `vendor/` 패턴이 `mavendor/x.js`에 매칭, `cmd/`가 `cmd-runner/x.ts`에 매칭)
-    는 더 이상 매칭되지 않는다. 루트의 패턴(`vendor/...`)과 중첩 경로의
-    패턴(`pkg/vendor/...`) 양쪽 모두 매칭은 유지된다.
+    매칭은 **디렉토리 경계**에서만 일어난다. path 앞에 `/`를 붙인 뒤 패턴 앞에도
+    `/`를 붙여 부분 문자열 매칭을 하므로, 경계 없이 단어가 이어지는 경우(예:
+    `vendor/`가 `mavendor/x.js`에 매칭)는 더 이상 매칭되지 않는다.
     """
-    # POSIX 슬래시로 정규화 + 앞에 / 부착 → 시작 경계도 / 매칭으로 통일
     search_path = file.path.replace("\\", "/")
     bounded = "/" + search_path
 
-    for rule in path_rules:
-        needle = "/" + rule.pattern  # 패턴 앞에 / 강제
+    for rule, cat in path_rules:
+        needle = "/" + rule.pattern
         if needle in bounded:
-            # exclude_extensions 체크
             if rule.exclude_extensions and file.extension in rule.exclude_extensions:
                 logger.debug(
-                    f"[SKIP] {file.path} → {rule.category.value} 경로 매칭이지만 "
+                    f"[SKIP] {file.path} → {cat} 경로 매칭이지만 "
                     f"확장자 {file.extension} 제외"
                 )
                 continue
-            return rule.category, f"경로 패턴 '{rule.pattern}'"
+            return cat, f"경로 패턴 '{rule.pattern}'"
     return None
 
 
