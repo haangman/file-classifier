@@ -1,30 +1,14 @@
-"""데이터 모델 정의 (plan.md §3)."""
+"""데이터 모델 정의 (plan.md §3).
+
+카테고리는 더 이상 enum이 아니라 사용자 정의 가능한 spec이다.
+시스템 고정 enum은 Confidence와 ClassificationMethod 두 개뿐이다.
+"""
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Optional
-
-
-class Category(Enum):
-    SOURCE = "Source"
-    VENDOR = "Vendor"
-    BUILD = "Build"
-    CONFIG = "Config"
-    INFRA = "Infra"
-    TEST = "Test"
-    ASSET = "Asset"
-    DOC = "Doc"
-    OTHERS = "Others"
-
-    @classmethod
-    def from_string(cls, value: str) -> "Category":
-        for member in cls:
-            if member.value == value:
-                return member
-        valid = ", ".join(m.value for m in cls)
-        raise ValueError(f"알 수 없는 카테고리: '{value}'. 유효 값: {valid}")
 
 
 class Confidence(Enum):
@@ -42,6 +26,21 @@ class ClassificationMethod(Enum):
     LLM_RECLASSIFIED = "llm:reclassified"
     LLM_BATCH = "llm:batch"
     LLM_RETRY = "llm:retry"
+
+
+@dataclass(frozen=True)
+class CategorySpec:
+    """사용자 정의 카테고리의 메타데이터 (룰은 별도 CategoryRules에 둔다).
+
+    name은 식별자 — 다른 카테고리와 비교할 때 문자열로 직접 비교.
+    color는 항상 채워진다 (사용자 미지정 시 자동 팔레트로 fallback).
+    examples / counter_examples는 LLM 프롬프트의 카테고리 정의 블록에 포함된다.
+    """
+    name: str
+    description: str
+    color: str
+    examples: tuple[str, ...] = ()
+    counter_examples: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -70,7 +69,7 @@ class FileMetadata:
 @dataclass
 class ClassificationResult:
     file: FileMetadata
-    category: Category
+    category: str                      # CategorySpec.name (사용자 정의)
     confidence: Confidence
     method: ClassificationMethod
     reason: str

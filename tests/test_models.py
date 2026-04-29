@@ -3,7 +3,7 @@
 import pytest
 
 from models import (
-    Category,
+    CategorySpec,
     ClassificationMethod,
     ClassificationResult,
     Confidence,
@@ -13,26 +13,28 @@ from models import (
 )
 
 
-class TestCategory:
-    def test_all_nine_categories_exist(self):
-        names = {c.value for c in Category}
-        assert names == {
-            "Source", "Vendor", "Build", "Config", "Infra",
-            "Test", "Asset", "Doc", "Others",
-        }
+class TestCategorySpec:
+    def test_required_fields(self):
+        s = CategorySpec(name="Source", description="desc", color="#4a90e2")
+        assert s.name == "Source"
+        assert s.description == "desc"
+        assert s.color == "#4a90e2"
+        assert s.examples == ()
+        assert s.counter_examples == ()
 
-    def test_from_string_valid(self):
-        assert Category.from_string("Source") is Category.SOURCE
-        assert Category.from_string("Others") is Category.OTHERS
+    def test_examples_and_counter_examples(self):
+        s = CategorySpec(
+            name="Source", description="d", color="#000",
+            examples=("src/a.py",),
+            counter_examples=("docs/x.py",),
+        )
+        assert s.examples == ("src/a.py",)
+        assert s.counter_examples == ("docs/x.py",)
 
-    def test_from_string_invalid_raises_with_valid_list(self):
-        with pytest.raises(ValueError) as exc_info:
-            Category.from_string("Unknown")
-        msg = str(exc_info.value)
-        assert "Unknown" in msg
-        # 에러 메시지에 유효 카테고리 목록이 포함되어야 한다 (plan.md §4)
-        assert "Source" in msg
-        assert "Others" in msg
+    def test_frozen(self):
+        s = CategorySpec(name="Source", description="d", color="#000")
+        with pytest.raises(Exception):
+            s.name = "Other"  # type: ignore
 
 
 class TestConfidence:
@@ -129,23 +131,32 @@ class TestGitCommit:
 
 
 class TestClassificationResult:
-    def test_default_tags_is_empty_list(self):
+    def test_category_is_string(self):
+        """카테고리는 사용자 정의 spec.name (str). enum이 아님."""
         fm = FileMetadata("a.py", "a.py", ".py", 10, [], "", False)
         r = ClassificationResult(
             file=fm,
-            category=Category.SOURCE,
+            category="Source",
             confidence=Confidence.HIGH,
             method=ClassificationMethod.RULE_EXTENSION,
             reason="test",
         )
+        assert r.category == "Source"
         assert r.tags == []
+
+    def test_arbitrary_category_name_allowed(self):
+        """사용자 정의 카테고리 이름이면 무엇이든 허용."""
+        fm = FileMetadata("a.py", "a.py", ".py", 10, [], "", False)
+        r = ClassificationResult(fm, "보안취약점", Confidence.HIGH,
+                                  ClassificationMethod.RULE_EXTENSION, "")
+        assert r.category == "보안취약점"
 
     def test_tags_are_independent_between_instances(self):
         """default_factory 덕분에 인스턴스 간 리스트 공유가 없어야 한다."""
         fm = FileMetadata("a.py", "a.py", ".py", 10, [], "", False)
-        r1 = ClassificationResult(fm, Category.SOURCE, Confidence.HIGH,
+        r1 = ClassificationResult(fm, "Source", Confidence.HIGH,
                                   ClassificationMethod.RULE_EXTENSION, "")
-        r2 = ClassificationResult(fm, Category.SOURCE, Confidence.HIGH,
+        r2 = ClassificationResult(fm, "Source", Confidence.HIGH,
                                   ClassificationMethod.RULE_EXTENSION, "")
         r1.tags.append("generated")
         assert r2.tags == []
