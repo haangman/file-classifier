@@ -30,7 +30,7 @@ from git_analyzer import analyze_files as analyze_git_files
 from llm_classifier import classify_by_llm, verify_path_classifications
 from llm_providers import create_provider
 from logger import setup_logging
-from models import Category, ClassificationMethod, ClassificationResult, Confidence
+from models import ClassificationMethod, ClassificationResult, Confidence
 from progress import ProgressDisplay
 from reporter import generate_report
 from rule_classifier import classify_by_rules
@@ -158,7 +158,7 @@ def run(args: argparse.Namespace) -> int:
     # 2. 룰 분류
     progress.section("Rule-based classification")
     high_confidence, medium_confidence, unclassified = classify_by_rules(
-        files, config.rules, progress, logger,
+        files, config.categories, config.rule_meta, progress, logger,
     )
 
     # 3. LLM 준비
@@ -210,11 +210,13 @@ def run(args: argparse.Namespace) -> int:
     llm_results: list[ClassificationResult] = []
     if unclassified:
         if config.skip_llm:
-            # 모두 Others/low/needs-review
-            logger.info(f"LLM 분류 건너뜀: 미매칭 {len(unclassified)}개 → Others")
-            from llm_classifier import _make_fallback_result
+            # 모두 fallback_category/low/needs-review
+            logger.info(f"LLM 분류 건너뜀: 미매칭 {len(unclassified)}개 → "
+                        f"{config.fallback_category}")
+            from llm_classifier import make_fallback_result
             llm_results = [
-                _make_fallback_result(f, "LLM 건너뜀") for f in unclassified
+                make_fallback_result(f, "LLM 건너뜀", config.fallback_category)
+                for f in unclassified
             ]
         else:
             progress.section(
@@ -239,6 +241,7 @@ def run(args: argparse.Namespace) -> int:
         provider_info=provider_info,
         config_path=config.config_path,
         verification_stats=verification_stats,
+        category_order=config.category_names(),
     )
     return 0
 

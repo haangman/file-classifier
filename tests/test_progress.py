@@ -7,7 +7,6 @@ import io
 import pytest
 
 from models import (
-    Category,
     ClassificationMethod,
     ClassificationResult,
     Confidence,
@@ -16,7 +15,7 @@ from models import (
 from progress import ProgressDisplay
 
 
-def _make_result(cat: Category, method: ClassificationMethod,
+def _make_result(cat: str, method: ClassificationMethod,
                  tags: list[str] | None = None) -> ClassificationResult:
     fm = FileMetadata(
         path="x", filename="x", extension=".x", size_bytes=0,
@@ -26,6 +25,10 @@ def _make_result(cat: Category, method: ClassificationMethod,
         file=fm, category=cat, confidence=Confidence.HIGH,
         method=method, reason="", tags=tags or [],
     )
+
+
+_DEFAULT_ORDER = ["Source", "Vendor", "Build", "Config", "Infra",
+                  "Test", "Asset", "Doc", "Others"]
 
 
 @pytest.fixture
@@ -108,23 +111,24 @@ class TestProgressDisplay:
 
     def test_summary_includes_all_categories_and_totals(self, progress, buf):
         results = [
-            _make_result(Category.SOURCE, ClassificationMethod.RULE_FILENAME),
-            _make_result(Category.SOURCE, ClassificationMethod.RULE_PATH_VERIFIED),
-            _make_result(Category.VENDOR, ClassificationMethod.RULE_EXTENSION),
-            _make_result(Category.OTHERS, ClassificationMethod.LLM_BATCH, tags=["needs-review"]),
+            _make_result("Source", ClassificationMethod.RULE_FILENAME),
+            _make_result("Source", ClassificationMethod.RULE_PATH_VERIFIED),
+            _make_result("Vendor", ClassificationMethod.RULE_EXTENSION),
+            _make_result("Others", ClassificationMethod.LLM_BATCH, tags=["needs-review"]),
         ]
         progress.show_summary(
             results=results,
             provider_info={"provider": "anthropic", "model": "claude-test"},
             config_path="./cfg.yaml",
             verification_stats={"total": 50, "confirmed": 48, "reclassified": 2},
+            category_order=_DEFAULT_ORDER,
         )
         out = buf.getvalue()
         assert "SUMMARY" in out
         assert "Total files:  4" in out
-        # 9개 카테고리 모두 표시
-        for cat in Category:
-            assert cat.value in out
+        # 명시한 카테고리 순서대로 모두 표시
+        for name in _DEFAULT_ORDER:
+            assert name in out
         # 메서드 분포
         assert "Method:" in out
         assert "Rule+LLM" in out
@@ -136,9 +140,26 @@ class TestProgressDisplay:
 
     def test_summary_no_verification_stats(self, progress, buf):
         progress.show_summary(results=[], provider_info=None,
-                              config_path="", verification_stats=None)
+                              config_path="", verification_stats=None,
+                              category_order=_DEFAULT_ORDER)
         out = buf.getvalue()
         assert "Verified:" not in out
+
+    def test_summary_with_custom_categories(self, progress, buf):
+        """사용자 정의 카테고리도 그대로 표시되어야 한다."""
+        results = [
+            _make_result("보안", ClassificationMethod.LLM_BATCH),
+            _make_result("성능", ClassificationMethod.LLM_BATCH),
+        ]
+        progress.show_summary(
+            results=results, provider_info=None,
+            config_path="", verification_stats=None,
+            category_order=["보안", "성능", "기타"],
+        )
+        out = buf.getvalue()
+        assert "보안" in out
+        assert "성능" in out
+        assert "기타" in out  # count=0이어도 표시
 
     def test_elapsed_format(self, progress):
         # _elapsed은 초 단위, 1분 이상이면 'Xm Ys' 포맷

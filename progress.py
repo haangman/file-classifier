@@ -6,7 +6,7 @@ import sys
 import time
 from typing import Optional
 
-from models import Category, ClassificationMethod, ClassificationResult
+from models import ClassificationMethod, ClassificationResult
 
 
 class ProgressDisplay:
@@ -162,7 +162,9 @@ class ProgressDisplay:
         provider_info: Optional[dict],
         config_path: str,
         verification_stats: Optional[dict],
+        category_order: Optional[list[str]] = None,
     ) -> None:
+        """카테고리 순서는 사용자 정의(config.category_names() 순). 미지정 시 등장 순."""
         total = len(results)
         bar = "═" * 34
         self._write(bar)
@@ -171,16 +173,28 @@ class ProgressDisplay:
         self._write(f" Total files:  {total:,}")
         self._write("─" * 34)
 
-        # 카테고리별 막대
-        by_cat = {c: 0 for c in Category}
+        # 카테고리별 막대 — 사용자 정의 순서 우선, 미지정 시 결과에서 등장한 순
+        by_cat: dict[str, int] = {}
         for r in results:
             by_cat[r.category] = by_cat.get(r.category, 0) + 1
 
-        for cat in Category:
-            count = by_cat.get(cat, 0)
+        if category_order:
+            ordered = list(category_order)
+            # 결과에 있는데 순서에 빠진 카테고리는 끝에 (LLM이 알 수 없는 이름 반환 등)
+            for name in by_cat:
+                if name not in ordered:
+                    ordered.append(name)
+        else:
+            ordered = list(by_cat.keys())
+
+        # 카테고리 라벨 폭 계산 (가장 긴 이름 + 1)
+        label_w = max((len(n) for n in ordered), default=8) + 1
+
+        for name in ordered:
+            count = by_cat.get(name, 0)
             pct = 0.0 if total == 0 else count / total * 100
             self._write(
-                f" {cat.value:<8} {self._bar(count, total)} {count:>4}  {pct:>5.1f}%"
+                f" {name:<{label_w}}{self._bar(count, total)} {count:>4}  {pct:>5.1f}%"
             )
 
         self._write("─" * 34)

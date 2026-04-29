@@ -10,14 +10,17 @@ import pytest
 
 from config_loader import (
     AppConfig,
+    CategoryDefinition,
+    CategoryRules,
     CollectorConfig,
     LoggingConfig,
     OutputConfig,
     PromptConfig,
-    RuleConfig,
+    PromptTemplates,
+    RuleMeta,
 )
 from models import (
-    Category,
+    CategorySpec,
     ClassificationMethod,
     ClassificationResult,
     Confidence,
@@ -29,6 +32,20 @@ from progress import ProgressDisplay
 from reporter import _build_html, _build_json, generate_report
 
 
+# 기존 9개 카테고리 + 색 (테스트 픽스처)
+_DEFAULT_CATEGORIES = [
+    ("Source", "#4a90e2"),
+    ("Vendor", "#9b59b6"),
+    ("Build", "#e67e22"),
+    ("Config", "#1abc9c"),
+    ("Infra", "#e74c3c"),
+    ("Test", "#27ae60"),
+    ("Asset", "#e91e63"),
+    ("Doc", "#795548"),
+    ("Others", "#7f8c8d"),
+]
+
+
 def _fm(path: str) -> FileMetadata:
     filename = path.rsplit("/", 1)[-1]
     return FileMetadata(
@@ -38,7 +55,7 @@ def _fm(path: str) -> FileMetadata:
     )
 
 
-def _r(path: str, cat: Category, conf: Confidence,
+def _r(path: str, cat: str, conf: Confidence,
        method: ClassificationMethod, tags: list[str] | None = None) -> ClassificationResult:
     return ClassificationResult(
         file=_fm(path), category=cat, confidence=conf,
@@ -48,13 +65,22 @@ def _r(path: str, cat: Category, conf: Confidence,
 
 def _make_app_config(tmp_path, out_name="out") -> AppConfig:
     out_dir = tmp_path / out_name
+    cat_defs = [
+        CategoryDefinition(
+            spec=CategorySpec(name=name, description="", color=color),
+            rules=CategoryRules(),
+        )
+        for name, color in _DEFAULT_CATEGORIES
+    ]
     return AppConfig(
         llm=LLMProviderConfig(provider="anthropic", model="claude-test",
                               api_key=None, base_url=None),
         collector=CollectorConfig(10, 512, 1_000_000, set(), True),
         prompt=PromptConfig(10, 30, 3),
-        categories={c.value: "" for c in Category},
-        rules=RuleConfig({}, {}, [], [], set(), []),
+        categories=cat_defs,
+        fallback_category="Others",
+        rule_meta=RuleMeta(),
+        prompts=PromptTemplates("", "", "", ""),
         output=OutputConfig(
             directory=str(out_dir),
             json_filename="r.json",
@@ -74,9 +100,9 @@ class TestBuildJson:
     def test_summary_counts_and_percentages(self, tmp_path):
         cfg = _make_app_config(tmp_path)
         results = [
-            _r("a.py", Category.SOURCE, Confidence.HIGH, ClassificationMethod.RULE_FILENAME),
-            _r("b.py", Category.SOURCE, Confidence.HIGH, ClassificationMethod.RULE_EXTENSION),
-            _r("c.md", Category.DOC, Confidence.HIGH, ClassificationMethod.RULE_FILENAME),
+            _r("a.py", "Source", Confidence.HIGH, ClassificationMethod.RULE_FILENAME),
+            _r("b.py", "Source", Confidence.HIGH, ClassificationMethod.RULE_EXTENSION),
+            _r("c.md", "Doc", Confidence.HIGH, ClassificationMethod.RULE_FILENAME),
         ]
         data = _build_json(results, "/proj", cfg, None)
         assert data["total_files"] == 3
@@ -88,9 +114,9 @@ class TestBuildJson:
     def test_all_categories_present_even_if_zero(self, tmp_path):
         cfg = _make_app_config(tmp_path)
         data = _build_json([], "/proj", cfg, None)
-        for cat in Category:
-            assert cat.value in data["summary"]
-            assert data["summary"][cat.value]["count"] == 0
+        for name, _ in _DEFAULT_CATEGORIES:
+            assert name in data["summary"]
+            assert data["summary"][name]["count"] == 0
 
     def test_all_methods_present(self, tmp_path):
         cfg = _make_app_config(tmp_path)
@@ -111,7 +137,7 @@ class TestBuildJson:
 
     def test_files_have_all_fields(self, tmp_path):
         cfg = _make_app_config(tmp_path)
-        r = _r("x.py", Category.SOURCE, Confidence.HIGH,
+        r = _r("x.py", "Source", Confidence.HIGH,
                ClassificationMethod.RULE_EXTENSION, tags=["generated"])
         data = _build_json([r], "/proj", cfg, None)
         f = data["files"][0]
@@ -170,11 +196,11 @@ class TestBuildJson:
         fm_c = FileMetadata("c.py", "c.py", ".py", 10, [], "", False)
 
         results = [
-            ClassificationResult(fm_a, Category.SOURCE, Confidence.HIGH,
+            ClassificationResult(fm_a, "Source", Confidence.HIGH,
                                   ClassificationMethod.RULE_EXTENSION, "x"),
-            ClassificationResult(fm_b, Category.SOURCE, Confidence.HIGH,
+            ClassificationResult(fm_b, "Source", Confidence.HIGH,
                                   ClassificationMethod.RULE_EXTENSION, "x"),
-            ClassificationResult(fm_c, Category.SOURCE, Confidence.HIGH,
+            ClassificationResult(fm_c, "Source", Confidence.HIGH,
                                   ClassificationMethod.RULE_EXTENSION, "x"),
         ]
 
@@ -214,9 +240,9 @@ class TestBuildJson:
         fm_b.git_commits = [shared]
         fm_b.repo_id = "repo0"
         results = [
-            ClassificationResult(fm_a, Category.SOURCE, Confidence.HIGH,
+            ClassificationResult(fm_a, "Source", Confidence.HIGH,
                                   ClassificationMethod.RULE_EXTENSION, ""),
-            ClassificationResult(fm_b, Category.SOURCE, Confidence.HIGH,
+            ClassificationResult(fm_b, "Source", Confidence.HIGH,
                                   ClassificationMethod.RULE_EXTENSION, ""),
         ]
         data = _build_json(results, "/proj", cfg, None,
@@ -236,7 +262,7 @@ class TestBuildJson:
             GitCommit("nor2222", "2026-04-19T10:00:00+00:00", "Alice", "edit"),
         ]
         fm.repo_id = "repo0"
-        result = ClassificationResult(fm, Category.SOURCE, Confidence.HIGH,
+        result = ClassificationResult(fm, "Source", Confidence.HIGH,
                                        ClassificationMethod.RULE_EXTENSION, "")
         data = _build_json([result], "/proj", cfg, None,
                            git_meta={"generated_at": "x", "collection_window_days": 30,
@@ -250,7 +276,7 @@ class TestBuildJson:
         cfg = _make_app_config(tmp_path)
         fm = FileMetadata("hot.py", "hot.py", ".py", 10, [], "", False,
                            git_commits=[], repo_id="repo0", git_truncated=True)
-        result = ClassificationResult(fm, Category.SOURCE, Confidence.HIGH,
+        result = ClassificationResult(fm, "Source", Confidence.HIGH,
                                        ClassificationMethod.RULE_EXTENSION, "")
         data = _build_json([result], "/proj", cfg, None,
                            git_meta={"generated_at": "x", "collection_window_days": 30,
@@ -291,7 +317,7 @@ class TestBuildHtml:
     def test_path_with_html_metachars_does_not_inject_raw_tags(self, tmp_path):
         """path/reason에 <script> 등이 있어도 임베디드 JSON에 raw HTML 토큰으로 새지 않음."""
         cfg = _make_app_config(tmp_path)
-        r = _r("src/<script>alert.py", Category.SOURCE, Confidence.HIGH,
+        r = _r("src/<script>alert.py", "Source", Confidence.HIGH,
                ClassificationMethod.RULE_EXTENSION)
         data = _build_json([r], "/proj", cfg, None)
         html_out = _build_html(data)
@@ -331,9 +357,9 @@ class TestBuildHtml:
         import json as _json
         cfg = _make_app_config(tmp_path)
         results = [
-            _r("src/a.py", Category.SOURCE, Confidence.HIGH,
+            _r("src/a.py", "Source", Confidence.HIGH,
                ClassificationMethod.RULE_EXTENSION),
-            _r("docs/intro.md", Category.DOC, Confidence.HIGH,
+            _r("docs/intro.md", "Doc", Confidence.HIGH,
                ClassificationMethod.RULE_FILENAME),
         ]
         data = _build_json(results, "/proj", cfg, None)
@@ -344,27 +370,25 @@ class TestBuildHtml:
         assert parsed["total_files"] == 2
         assert {f["path"] for f in parsed["files"]} == {"src/a.py", "docs/intro.md"}
 
-    def test_html_includes_chip_for_each_of_nine_categories(self, tmp_path):
+    def test_html_includes_chip_for_each_category(self, tmp_path):
         cfg = _make_app_config(tmp_path)
         data = _build_json([], "/proj", cfg, None)
         html_out = _build_html(data)
-        for cat in Category:
-            assert f"data-cat='{cat.value}'" in html_out, f"{cat.value} 칩 누락"
+        for name, _ in _DEFAULT_CATEGORIES:
+            assert f"data-cat='{name}'" in html_out, f"{name} 칩 누락"
 
     def test_html_defines_color_for_each_category(self, tmp_path):
-        """9개 카테고리 색이 모두 HTML 출력에 등장 (CSS 변수 + 인라인 style + JSON)."""
-        from reporter import CATEGORY_COLORS
+        """카테고리별 색이 모두 HTML에 등장 (인라인 style + JSON 임베드)."""
         cfg = _make_app_config(tmp_path)
         data = _build_json([], "/proj", cfg, None)
         html_out = _build_html(data)
-        for cat in Category:
-            color = CATEGORY_COLORS[cat.value]
-            assert color in html_out, f"{cat.value}={color} 색이 HTML에 없음"
+        for name, color in _DEFAULT_CATEGORIES:
+            assert color in html_out, f"{name}={color} 색이 HTML에 없음"
 
     def test_html_escapes_script_close_in_embedded_data(self, tmp_path):
         """reason에 </script><script>가 들어와도 raw 토큰으로 새지 않아야 한다 (XSS 방어)."""
         cfg = _make_app_config(tmp_path)
-        r = _r("x.xyz", Category.OTHERS, Confidence.LOW,
+        r = _r("x.xyz", "Others", Confidence.LOW,
                ClassificationMethod.LLM_BATCH)
         r.reason = "</script><script>alert('xss')</script>"
         data = _build_json([r], "/proj", cfg, None)
@@ -385,12 +409,20 @@ class TestBuildHtml:
         assert 'class="detail-panel"' in html_out or 'class="detail-panel ' in html_out
         assert 'id="detail-panel"' in html_out
 
-    def test_category_colors_covers_all_nine_categories(self):
-        """모듈 상수 CATEGORY_COLORS는 9개 카테고리를 모두 커버해야 한다."""
-        from reporter import CATEGORY_COLORS
-        assert {c.value for c in Category} == set(CATEGORY_COLORS.keys())
-        for color in CATEGORY_COLORS.values():
+    def test_category_colors_in_json_payload(self, tmp_path):
+        """category_colors가 JSON에 모두 포함되고 #RRGGBB 포맷이어야 한다."""
+        cfg = _make_app_config(tmp_path)
+        data = _build_json([], "/proj", cfg, None)
+        for name, _ in _DEFAULT_CATEGORIES:
+            assert name in data["category_colors"]
+        for color in data["category_colors"].values():
             assert color.startswith("#") and len(color) == 7
+
+    def test_category_order_preserved_in_json(self, tmp_path):
+        """category_order가 config에 정의된 순서를 그대로 따라야 한다."""
+        cfg = _make_app_config(tmp_path)
+        data = _build_json([], "/proj", cfg, None)
+        assert data["category_order"] == [name for name, _ in _DEFAULT_CATEGORIES]
 
     # ─── 신규: Splitter + lazy render + 5000+ 파일 회귀 가드 ─────
 
@@ -572,14 +604,14 @@ class TestBuildHtml:
         import time
         cfg = _make_app_config(tmp_path)
         results = []
-        cats = list(Category)
+        cat_names = [name for name, _ in _DEFAULT_CATEGORIES]
         # 그럴듯한 디렉토리 분포: 5개 루트 폴더 × 100 하위 × 10 파일 = 5000
         for i in range(5000):
             top = i // 1000
             mid = (i // 100) % 10
             leaf = i % 100
             path = f"pkg{top}/sub{mid}/mod{leaf}.py"
-            cat = cats[i % len(cats)]
+            cat = cat_names[i % len(cat_names)]
             results.append(_r(path, cat, Confidence.HIGH,
                               ClassificationMethod.LLM_BATCH))
 
@@ -612,7 +644,7 @@ class TestGenerateReport:
         logger.setLevel(logging.DEBUG)
 
         results = [
-            _r("a.py", Category.SOURCE, Confidence.HIGH,
+            _r("a.py", "Source", Confidence.HIGH,
                ClassificationMethod.RULE_EXTENSION),
         ]
         json_path, html_path = generate_report(

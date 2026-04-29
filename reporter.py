@@ -12,34 +12,11 @@ from typing import Optional
 
 from config_loader import AppConfig
 from models import (
-    Category,
     ClassificationMethod,
     ClassificationResult,
     Confidence,
 )
 from progress import ProgressDisplay
-
-
-# ─────────────────────────────────────────────────────────
-# 카테고리 색 팔레트 — 칩·배지·상세 패널·파일 라벨이 공유하는 단일 진실
-# ─────────────────────────────────────────────────────────
-
-CATEGORY_COLORS: dict[str, str] = {
-    "Source": "#4a90e2",  # 파랑
-    "Vendor": "#9b59b6",  # 보라
-    "Build":  "#e67e22",  # 주황
-    "Config": "#1abc9c",  # 청록
-    "Infra":  "#e74c3c",  # 빨강
-    "Test":   "#27ae60",  # 초록
-    "Asset":  "#e91e63",  # 분홍
-    "Doc":    "#795548",  # 갈색
-    "Others": "#7f8c8d",  # 회색
-}
-
-# 9개 카테고리 모두 색이 정의되어 있는지 import 시점에 확인 (회귀 방지)
-_missing = {c.value for c in Category} - set(CATEGORY_COLORS)
-if _missing:
-    raise RuntimeError(f"CATEGORY_COLORS에 빠진 카테고리: {_missing}")
 
 
 def generate_report(
@@ -90,12 +67,21 @@ def _build_json(
 ) -> dict:
     total = len(results)
 
+    # 카테고리 순서/색은 사용자 정의(config.categories) 기준
+    category_order = config.category_names()
+    category_colors = {c.spec.name: c.spec.color for c in config.categories}
+    # 결과에 LLM이 알 수 없는 이름을 반환했으면 끝에 추가 (자동 회색)
+    for r in results:
+        if r.category not in category_order:
+            category_order.append(r.category)
+            category_colors.setdefault(r.category, "#888888")
+
     cat_counts = Counter(r.category for r in results)
-    summary = {}
-    for cat in Category:
-        count = cat_counts.get(cat, 0)
+    summary: dict[str, dict] = {}
+    for name in category_order:
+        count = cat_counts.get(name, 0)
         pct = 0.0 if total == 0 else round(count / total * 100, 1)
-        summary[cat.value] = {"count": count, "percentage": pct}
+        summary[name] = {"count": count, "percentage": pct}
 
     method_counts = Counter(r.method for r in results)
     methods = {m.value: method_counts.get(m, 0) for m in ClassificationMethod}
@@ -111,7 +97,7 @@ def _build_json(
     for r in results:
         entry = {
             "path": r.file.path,
-            "category": r.category.value,
+            "category": r.category,        # 신 형식: 문자열
             "confidence": r.confidence.value,
             "method": r.method.value,
             "reason": r.reason,
@@ -120,7 +106,7 @@ def _build_json(
         if git_active:
             commits_field, rename_history = _serialize_git_for_file(r.file, commit_pool)
             entry["repo_id"] = r.file.repo_id
-            entry["commits"] = commits_field  # None=untracked, []=in-tree but no changes
+            entry["commits"] = commits_field
             if rename_history:
                 entry["rename_history"] = rename_history
             entry["truncated"] = bool(r.file.git_truncated)
@@ -136,6 +122,8 @@ def _build_json(
             "model": config.llm.model,
         },
         "summary": summary,
+        "category_order": category_order,
+        "category_colors": category_colors,
         "classification_methods": methods,
         "verification_stats": verification_stats,
         "confidence_distribution": confidence,
@@ -200,7 +188,7 @@ def _safe_json_for_html(obj) -> str:
 def _build_html(data: dict) -> str:
     """단일 정적 HTML. 외부 의존성 없이 vanilla JS로 동작."""
     payload = _safe_json_for_html(data)
-    colors_payload = _safe_json_for_html(CATEGORY_COLORS)
+    colors_payload = _safe_json_for_html(data.get("category_colors", {}))
 
     header_meta = _render_header(data)
     chips_html = _render_chips(data)
@@ -246,15 +234,17 @@ def _render_header(data: dict) -> str:
 
 def _render_chips(data: dict) -> str:
     summary = data.get("summary", {})
+    colors = data.get("category_colors", {})
+    order = data.get("category_order", []) or list(summary.keys())
     chips: list[str] = []
-    for cat in Category:
-        info = summary.get(cat.value, {"count": 0})
-        color = CATEGORY_COLORS[cat.value]
+    for name in order:
+        info = summary.get(name, {"count": 0})
+        color = colors.get(name, "#888888")
         chips.append(
-            f"<button type='button' class='chip on' data-cat='{html.escape(cat.value)}' "
+            f"<button type='button' class='chip on' data-cat='{html.escape(name)}' "
             f"style='--c:{color}'>"
             f"<span class='dot' aria-hidden='true'></span>"
-            f"<span class='chip-label'>{html.escape(cat.value)}</span>"
+            f"<span class='chip-label'>{html.escape(name)}</span>"
             f"<em class='chip-count'>{info.get('count', 0)}</em>"
             f"</button>"
         )
@@ -270,19 +260,21 @@ def _render_chips(data: dict) -> str:
 def _render_dashboard(data: dict) -> str:
     total = data.get("total_files", 0)
     summary = data.get("summary", {})
+    colors = data.get("category_colors", {})
+    order = data.get("category_order", []) or list(summary.keys())
 
     # 카테고리 막대
     bar_rows: list[str] = []
     max_count = max((v["count"] for v in summary.values()), default=0) or 1
-    for cat in Category:
-        info = summary.get(cat.value, {"count": 0, "percentage": 0.0})
+    for name in order:
+        info = summary.get(name, {"count": 0, "percentage": 0.0})
         count = info.get("count", 0)
         pct = info.get("percentage", 0.0)
         bar_w = int(count / max_count * 240) if max_count else 0
-        color = CATEGORY_COLORS[cat.value]
+        color = colors.get(name, "#888888")
         bar_rows.append(
             f"<tr>"
-            f"<td><span class='cat-pill' style='--c:{color}'>{html.escape(cat.value)}</span></td>"
+            f"<td><span class='cat-pill' style='--c:{color}'>{html.escape(name)}</span></td>"
             f"<td>{count}</td>"
             f"<td>{pct:.1f}%</td>"
             f"<td><span class='bar' style='width:{bar_w}px;background:{color}'></span></td>"
@@ -438,21 +430,15 @@ def _render_verification(stats: Optional[dict]) -> str:
     )
 
 
-def _render_color_css_vars() -> str:
-    """:root 안에 들어갈 카테고리 색 CSS 변수."""
-    lines = []
-    for name, color in CATEGORY_COLORS.items():
-        lines.append(f"  --cat-{name.lower()}: {color};")
-    return "\n".join(lines)
-
-
 # ─────────────────────────────────────────────────────────
 # CSS · JS · HTML 템플릿
+#
+# 카테고리 색은 CSS 변수가 아니라 각 DOM 요소의 인라인 style="--c:#xxx"로
+# 부여한다. 카테고리가 사용자 정의이므로 CSS 빌드 시점에는 색을 모른다.
 # ─────────────────────────────────────────────────────────
 
 _CSS = r"""
 :root {
-__COLOR_VARS__
   --bg: #fafafa;
   --panel: #fff;
   --border: #e5e7eb;
@@ -1535,11 +1521,3 @@ __VERIFICATION__
 """
 
 
-# CSS 안에 카테고리 색 변수 주입 (CSS는 .format 미사용 — _CSS는 r-string)
-def _build_html_finalize_css() -> str:
-    """모듈 import 시점에 CSS의 __COLOR_VARS__ 토큰을 실제 변수로 치환."""
-    return _CSS.replace("__COLOR_VARS__", _render_color_css_vars())
-
-
-# 모듈 로딩 시점에 한 번 치환해두기
-_CSS = _build_html_finalize_css()
