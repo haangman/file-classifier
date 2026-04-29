@@ -1,12 +1,16 @@
 # =============================================================================
-# 파일 분류기 설정 파일
+# 파일 분류기 설정 파일 (범용)
+#
+# 카테고리·룰·LLM 프롬프트가 모두 이 파일에서 사용자 정의된다.
+# 자기 도메인에 맞춰 categories 리스트, prompts 섹션, fallback_category를
+# 자유롭게 편집하라.
 # =============================================================================
 
 # -----------------------------------------------------------------------------
 # LLM 프로바이더 설정
 # -----------------------------------------------------------------------------
 llm:
-  provider: "anthropic"              # anthropic | openai | gemini | ollama
+  provider: "anthropic"              # anthropic | openai | gemini | ollama | claude_cli
   model: null                        # null이면 프로바이더별 기본 모델 사용
   api_key: null                      # null이면 환경변수에서 읽음
   base_url: null                     # 커스텀 엔드포인트 (Azure OpenAI, 원격 Ollama 등)
@@ -17,7 +21,6 @@ llm:
   max_retries: 3                     # API 호출 실패 시 재시도 횟수
   retry_base_delay: 1.0              # 재시도 기본 대기 시간 (초, 지수 백오프)
 
-  # 프로바이더별 기본값
   provider_defaults:
     anthropic:
       model: "claude-sonnet-4-20250514"
@@ -43,10 +46,9 @@ llm:
     claude_cli:
       # 구독 요금제 (Max/Pro) 기반 Claude Code CLI 호출.
       # 사전 요구: npm install -g @anthropic-ai/claude-code && claude login
-      # API 키 불필요 — OAuth 구독 세션을 재사용한다.
       model: "claude-sonnet-4-5"
       api_key_env: null
-      batch_size: 20              # CLI 프로세스 기동 오버헤드 고려하여 조금 크게
+      batch_size: 20
       retry_batch_size: 10
 
 # -----------------------------------------------------------------------------
@@ -79,7 +81,7 @@ collector:
   skip_ignored_directories: true
 
 # -----------------------------------------------------------------------------
-# LLM 프롬프트 설정
+# 프리뷰/컨텍스트 설정
 # -----------------------------------------------------------------------------
 prompt:
   preview_lines: 30
@@ -87,330 +89,312 @@ prompt:
   context_examples_per_category: 5
 
 # -----------------------------------------------------------------------------
-# 카테고리 정의 (LLM 프롬프트에 포함)
+# 카테고리 정의 (사용자 자유 — 이름·설명·색·룰·예시까지 전부)
+#
+# 카테고리 순서가 룰 매칭 우선순위. 한 파일이 여러 카테고리의 룰에 매칭되면
+# 첫 번째 카테고리가 채택된다 (high → medium 순으로 우선).
+# color는 옵션. 미지정 시 자동 팔레트(HSL 균등 분포)로 채워진다.
+# examples / counter_examples는 LLM 프롬프트의 카테고리 정의 블록에 포함된다.
 # -----------------------------------------------------------------------------
 categories:
-  Source: "자체 개발 소스코드. 애플리케이션 동작을 위한 핵심 로직. 자동 생성 코드 포함."
-  Vendor: "외부 의존성. 서드파티 라이브러리 및 프레임워크. 테스트 프레임워크(gtest 등) 포함."
-  Build: "빌드를 수행하기 위한 설정·스크립트. 빌드 산출물은 Others."
-  Config: "도구·환경 설정 파일. Git 설정, 린터 설정, 에디터 설정 등."
-  Infra: "인프라·배포 관련 파일. CI/CD 파이프라인, 컨테이너, IaC."
-  Test: "자체 작성 테스트 코드. 외부 테스트 프레임워크는 Vendor."
-  Asset: "비코드 리소스·에셋. 이미지, 폰트, 번역 파일, 정적 데이터."
-  Doc: "문서 파일. README, API 문서, 설계 문서."
-  Others: "위 어디에도 속하지 않는 파일. IDE 설정, 로그, 캐시, 락 파일, 라이선스."
+  - name: "Source"
+    description: "자체 개발 소스코드. 애플리케이션 동작을 위한 핵심 로직. 자동 생성 코드 포함."
+    color: "#4a90e2"
+    examples:
+      - "src/main.py"
+      - "app/api/routes.ts"
+      - "internal/server/handler.go"
+    counter_examples:
+      - "docs/generate.py"           # 빌드 스크립트
+      - "vendor/lodash/index.js"     # 외부 라이브러리
+    rules:
+      paths:
+        - pattern: "src/"
+        - pattern: "lib/"
+        - pattern: "app/"
+        - pattern: "pkg/"
+        - pattern: "cmd/"
+        - pattern: "internal/"
+
+  - name: "Vendor"
+    description: "외부 의존성. 서드파티 라이브러리 및 프레임워크. 테스트 프레임워크(gtest 등) 포함."
+    color: "#9b59b6"
+    examples:
+      - "vendor/lodash/lodash.min.js"
+      - "third_party/grpc/include/grpc.h"
+      - "node_modules/react/index.js"
+    rules:
+      paths:
+        - pattern: "vendor/"
+        - pattern: "third_party/"
+        - pattern: "third-party/"
+        - pattern: "thirdparty/"
+        - pattern: "external/"
+        - pattern: "deps/"
+        - pattern: "node_modules/"
+
+  - name: "Build"
+    description: "빌드를 수행하기 위한 설정·스크립트. 빌드 산출물은 Others."
+    color: "#e67e22"
+    examples:
+      - "Makefile"
+      - "pyproject.toml"
+      - "vite.config.ts"
+    rules:
+      filenames:
+        - "Makefile"
+        - "CMakeLists.txt"
+        - "build.gradle"
+        - "build.gradle.kts"
+        - "pom.xml"
+        - "BUILD"
+        - "BUILD.bazel"
+        - "WORKSPACE"
+        - "meson.build"
+        - "SConstruct"
+        - "SConscript"
+        - "Rakefile"
+        - "Gulpfile.js"
+        - "Gruntfile.js"
+        - "rollup.config.js"
+        - "rollup.config.mjs"
+        - "webpack.config.js"
+        - "webpack.config.ts"
+        - "vite.config.js"
+        - "vite.config.ts"
+        - "esbuild.config.js"
+        - "turbo.json"
+        - "nx.json"
+        - "setup.py"
+        - "setup.cfg"
+        - "pyproject.toml"
+        - "Cargo.toml"
+        - "go.mod"
+        - "go.sum"
+        - "package.json"
+        - "requirements.txt"
+      paths:
+        - pattern: "build/scripts/"
+        - pattern: "cmake/"
+
+  - name: "Config"
+    description: "도구·환경 설정 파일. Git 설정, 린터 설정, 에디터 설정 등."
+    color: "#1abc9c"
+    examples:
+      - ".eslintrc.json"
+      - "tsconfig.json"
+      - ".env.example"
+    rules:
+      filenames:
+        - ".gitignore"
+        - ".gitattributes"
+        - ".gitmodules"
+        - ".editorconfig"
+        - ".prettierrc"
+        - ".prettierrc.json"
+        - ".prettierrc.yml"
+        - ".prettierignore"
+        - ".eslintrc"
+        - ".eslintrc.js"
+        - ".eslintrc.json"
+        - ".eslintrc.yml"
+        - ".eslintignore"
+        - ".stylelintrc"
+        - ".babelrc"
+        - "babel.config.js"
+        - "babel.config.json"
+        - "tsconfig.json"
+        - "jsconfig.json"
+        - ".env"
+        - ".env.example"
+        - ".env.local"
+        - ".env.development"
+        - ".env.production"
+        - ".flake8"
+        - ".pylintrc"
+        - "mypy.ini"
+        - ".clang-format"
+        - ".clang-tidy"
+        - "rustfmt.toml"
+        - "clippy.toml"
+        - ".dockerignore"
+        - ".npmrc"
+        - ".yarnrc"
+        - ".nvmrc"
+        - ".tool-versions"
+        - ".python-version"
+        - ".ruby-version"
+        - ".node-version"
+        - "rust-toolchain.toml"
+        - "jest.config.js"
+        - "jest.config.ts"
+        - "vitest.config.js"
+        - "vitest.config.ts"
+        - "pytest.ini"
+        - "tox.ini"
+        - ".coveragerc"
+        - "codecov.yml"
+      filename_patterns:
+        - "^\\.env\\..+$"
+
+  - name: "Infra"
+    description: "인프라·배포 관련 파일. CI/CD 파이프라인, 컨테이너, IaC."
+    color: "#e74c3c"
+    examples:
+      - "Dockerfile"
+      - ".github/workflows/ci.yml"
+      - "infra/terraform/main.tf"
+    rules:
+      filenames:
+        - "Dockerfile"
+        - "Jenkinsfile"
+        - "Vagrantfile"
+        - "Procfile"
+        - "docker-compose.yml"
+        - "docker-compose.yaml"
+        - "skaffold.yaml"
+        - "helmfile.yaml"
+      filename_patterns:
+        - "^Dockerfile\\..+$"
+        - "^docker-compose\\..+\\.ya?ml$"
+        - ".*\\.tf$"
+        - ".*\\.tfvars$"
+        - ".*\\.hcl$"
+      paths:
+        - pattern: ".github/workflows/"
+        - pattern: ".github/actions/"
+        - pattern: ".gitlab-ci/"
+        - pattern: ".circleci/"
+        - pattern: "deploy/"
+          exclude_extensions: [".py", ".js", ".ts", ".rb", ".go", ".rs", ".java"]
+        - pattern: "deployment/"
+          exclude_extensions: [".py", ".js", ".ts", ".rb", ".go", ".rs", ".java"]
+        - pattern: "infra/"
+          exclude_extensions: [".py", ".js", ".ts", ".rb", ".go", ".rs", ".java"]
+        - pattern: "infrastructure/"
+        - pattern: "terraform/"
+        - pattern: "ansible/"
+        - pattern: "k8s/"
+        - pattern: "kubernetes/"
+        - pattern: "helm/"
+
+  - name: "Test"
+    description: "자체 작성 테스트 코드. 외부 테스트 프레임워크는 Vendor."
+    color: "#27ae60"
+    examples:
+      - "tests/test_main.py"
+      - "frontend/__tests__/App.test.tsx"
+    rules:
+      paths:
+        - pattern: "test/"
+        - pattern: "tests/"
+        - pattern: "__tests__/"
+        - pattern: "spec/"
+        - pattern: "test_"
+
+  - name: "Asset"
+    description: "비코드 리소스·에셋. 이미지, 폰트, 번역 파일, 정적 데이터."
+    color: "#e91e63"
+    examples:
+      - "assets/logo.png"
+      - "fonts/Roboto.woff2"
+      - "locales/ko.json"
+    counter_examples:
+      - "assets/build-icons.js"      # 빌드 스크립트는 Source/Build
+    rules:
+      extensions:
+        - ".png"
+        - ".jpg"
+        - ".jpeg"
+        - ".gif"
+        - ".svg"
+        - ".ico"
+        - ".bmp"
+        - ".webp"
+        - ".woff"
+        - ".woff2"
+        - ".ttf"
+        - ".otf"
+        - ".eot"
+        - ".mp3"
+        - ".mp4"
+        - ".wav"
+        - ".ogg"
+      paths:
+        - pattern: "assets/"
+          exclude_extensions: [".py", ".js", ".ts", ".jsx", ".tsx", ".rb", ".go", ".rs", ".java", ".sh"]
+        - pattern: "resources/"
+          exclude_extensions: [".py", ".js", ".ts", ".jsx", ".tsx", ".rb", ".go", ".rs", ".java", ".sh"]
+        - pattern: "static/"
+          exclude_extensions: [".py", ".js", ".ts", ".jsx", ".tsx", ".rb", ".go", ".rs", ".java", ".sh"]
+        - pattern: "public/"
+          exclude_extensions: [".py", ".js", ".ts", ".jsx", ".tsx", ".rb", ".go", ".rs", ".java", ".sh"]
+        - pattern: "images/"
+        - pattern: "fonts/"
+        - pattern: "i18n/"
+        - pattern: "locales/"
+        - pattern: "locale/"
+
+  - name: "Doc"
+    description: "문서 파일. README, API 문서, 설계 문서."
+    color: "#795548"
+    examples:
+      - "README.md"
+      - "docs/architecture.md"
+      - "CHANGELOG.md"
+    counter_examples:
+      - "docs/generate.py"           # Sphinx 빌드 스크립트
+    rules:
+      filenames:
+        - "README.md"
+        - "README.rst"
+        - "README.txt"
+        - "README"
+        - "CHANGELOG.md"
+        - "CHANGELOG.rst"
+        - "CHANGES.md"
+        - "HISTORY.md"
+        - "CONTRIBUTING.md"
+        - "CONTRIBUTORS.md"
+        - "AUTHORS.md"
+        - "CODE_OF_CONDUCT.md"
+        - "SECURITY.md"
+      paths:
+        - pattern: "docs/"
+          exclude_extensions: [".py", ".js", ".ts", ".rb", ".go", ".rs", ".java", ".sh"]
+        - pattern: "doc/"
+          exclude_extensions: [".py", ".js", ".ts", ".rb", ".go", ".rs", ".java", ".sh"]
+        - pattern: "documentation/"
+          exclude_extensions: [".py", ".js", ".ts", ".rb", ".go", ".rs", ".java", ".sh"]
+
+  - name: "Others"
+    description: "위 어디에도 속하지 않는 파일. IDE 설정, 로그, 캐시, 락 파일, 라이선스."
+    color: "#7f8c8d"
+    examples:
+      - "LICENSE"
+      - "package-lock.json"
+    rules:
+      extensions:
+        - ".lock"
+      filenames:
+        - "LICENSE"
+        - "LICENSE.md"
+        - "LICENSE.txt"
+        - "NOTICE"
+        - "PATENTS"
+        - ".mailmap"
 
 # -----------------------------------------------------------------------------
-# 룰 기반 분류 규칙
+# fallback 카테고리 — LLM이 알 수 없는 카테고리를 반환하거나 분류 실패 시 대피처.
+# categories[].name 중 하나여야 한다.
 # -----------------------------------------------------------------------------
-rules:
-  # 확장자 → 카테고리 (confidence: high)
-  extension:
-    ".png": "Asset"
-    ".jpg": "Asset"
-    ".jpeg": "Asset"
-    ".gif": "Asset"
-    ".svg": "Asset"
-    ".ico": "Asset"
-    ".bmp": "Asset"
-    ".webp": "Asset"
-    ".woff": "Asset"
-    ".woff2": "Asset"
-    ".ttf": "Asset"
-    ".otf": "Asset"
-    ".eot": "Asset"
-    ".mp3": "Asset"
-    ".mp4": "Asset"
-    ".wav": "Asset"
-    ".ogg": "Asset"
-    ".lock": "Others"
+fallback_category: "Others"
 
-  # 파일명 정확 일치 → 카테고리 (confidence: high)
-  filename:
-    "Makefile": "Build"
-    "CMakeLists.txt": "Build"
-    "build.gradle": "Build"
-    "build.gradle.kts": "Build"
-    "pom.xml": "Build"
-    "BUILD": "Build"
-    "BUILD.bazel": "Build"
-    "WORKSPACE": "Build"
-    "meson.build": "Build"
-    "SConstruct": "Build"
-    "SConscript": "Build"
-    "Rakefile": "Build"
-    "Gulpfile.js": "Build"
-    "Gruntfile.js": "Build"
-    "rollup.config.js": "Build"
-    "rollup.config.mjs": "Build"
-    "webpack.config.js": "Build"
-    "webpack.config.ts": "Build"
-    "vite.config.js": "Build"
-    "vite.config.ts": "Build"
-    "esbuild.config.js": "Build"
-    "turbo.json": "Build"
-    "nx.json": "Build"
-    "setup.py": "Build"
-    "setup.cfg": "Build"
-    "pyproject.toml": "Build"
-    "Cargo.toml": "Build"
-    "go.mod": "Build"
-    "go.sum": "Build"
-    "package.json": "Build"
-    "requirements.txt": "Build"
-    "Dockerfile": "Infra"
-    "Jenkinsfile": "Infra"
-    "Vagrantfile": "Infra"
-    "Procfile": "Infra"
-    "docker-compose.yml": "Infra"
-    "docker-compose.yaml": "Infra"
-    "skaffold.yaml": "Infra"
-    "helmfile.yaml": "Infra"
-    ".gitignore": "Config"
-    ".gitattributes": "Config"
-    ".gitmodules": "Config"
-    ".editorconfig": "Config"
-    ".prettierrc": "Config"
-    ".prettierrc.json": "Config"
-    ".prettierrc.yml": "Config"
-    ".prettierignore": "Config"
-    ".eslintrc": "Config"
-    ".eslintrc.js": "Config"
-    ".eslintrc.json": "Config"
-    ".eslintrc.yml": "Config"
-    ".eslintignore": "Config"
-    ".stylelintrc": "Config"
-    ".babelrc": "Config"
-    "babel.config.js": "Config"
-    "babel.config.json": "Config"
-    "tsconfig.json": "Config"
-    "jsconfig.json": "Config"
-    ".env": "Config"
-    ".env.example": "Config"
-    ".env.local": "Config"
-    ".env.development": "Config"
-    ".env.production": "Config"
-    ".flake8": "Config"
-    ".pylintrc": "Config"
-    "mypy.ini": "Config"
-    ".clang-format": "Config"
-    ".clang-tidy": "Config"
-    "rustfmt.toml": "Config"
-    "clippy.toml": "Config"
-    ".dockerignore": "Config"
-    ".npmrc": "Config"
-    ".yarnrc": "Config"
-    ".nvmrc": "Config"
-    ".tool-versions": "Config"
-    ".python-version": "Config"
-    ".ruby-version": "Config"
-    ".node-version": "Config"
-    "rust-toolchain.toml": "Config"
-    "jest.config.js": "Config"
-    "jest.config.ts": "Config"
-    "vitest.config.js": "Config"
-    "vitest.config.ts": "Config"
-    "pytest.ini": "Config"
-    "tox.ini": "Config"
-    ".coveragerc": "Config"
-    "codecov.yml": "Config"
-    "README.md": "Doc"
-    "README.rst": "Doc"
-    "README.txt": "Doc"
-    "README": "Doc"
-    "CHANGELOG.md": "Doc"
-    "CHANGELOG.rst": "Doc"
-    "CHANGES.md": "Doc"
-    "HISTORY.md": "Doc"
-    "CONTRIBUTING.md": "Doc"
-    "CONTRIBUTORS.md": "Doc"
-    "AUTHORS.md": "Doc"
-    "CODE_OF_CONDUCT.md": "Doc"
-    "SECURITY.md": "Doc"
-    "LICENSE": "Others"
-    "LICENSE.md": "Others"
-    "LICENSE.txt": "Others"
-    "NOTICE": "Others"
-    "PATENTS": "Others"
-    ".mailmap": "Others"
-
-  # 파일명 패턴 (confidence: high)
-  filename_pattern:
-    - pattern: "^Dockerfile\\..+$"
-      category: "Infra"
-    - pattern: "^\\.env\\..+$"
-      category: "Config"
-    - pattern: "^docker-compose\\..+\\.ya?ml$"
-      category: "Infra"
-    - pattern: ".*\\.tf$"
-      category: "Infra"
-    - pattern: ".*\\.tfvars$"
-      category: "Infra"
-    - pattern: ".*\\.hcl$"
-      category: "Infra"
-
-  # 경로 패턴 (confidence: medium, exclude_extensions에 해당하면 미매칭 처리)
-  # exclude_extensions: 해당 확장자를 가진 파일은 이 경로 룰을 적용하지 않고 LLM으로 넘김
-  path:
-    # Vendor (소스 확장자 제외 없음 — vendor 내 코드도 Vendor임)
-    - pattern: "vendor/"
-      category: "Vendor"
-    - pattern: "third_party/"
-      category: "Vendor"
-    - pattern: "third-party/"
-      category: "Vendor"
-    - pattern: "thirdparty/"
-      category: "Vendor"
-    - pattern: "external/"
-      category: "Vendor"
-    - pattern: "deps/"
-      category: "Vendor"
-    - pattern: "node_modules/"
-      category: "Vendor"
-    # Test (소스 확장자 제외 없음 — test 내 코드는 Test임)
-    - pattern: "test/"
-      category: "Test"
-    - pattern: "tests/"
-      category: "Test"
-    - pattern: "__tests__/"
-      category: "Test"
-    - pattern: "spec/"
-      category: "Test"
-    - pattern: "test_"
-      category: "Test"
-    # Infra
-    - pattern: ".github/workflows/"
-      category: "Infra"
-    - pattern: ".github/actions/"
-      category: "Infra"
-    - pattern: ".gitlab-ci/"
-      category: "Infra"
-    - pattern: ".circleci/"
-      category: "Infra"
-    - pattern: "deploy/"
-      category: "Infra"
-      exclude_extensions: [".py", ".js", ".ts", ".rb", ".go", ".rs", ".java"]
-    - pattern: "deployment/"
-      category: "Infra"
-      exclude_extensions: [".py", ".js", ".ts", ".rb", ".go", ".rs", ".java"]
-    - pattern: "infra/"
-      category: "Infra"
-      exclude_extensions: [".py", ".js", ".ts", ".rb", ".go", ".rs", ".java"]
-    - pattern: "infrastructure/"
-      category: "Infra"
-    - pattern: "terraform/"
-      category: "Infra"
-    - pattern: "ansible/"
-      category: "Infra"
-    - pattern: "k8s/"
-      category: "Infra"
-    - pattern: "kubernetes/"
-      category: "Infra"
-    - pattern: "helm/"
-      category: "Infra"
-    # Doc (소스 확장자는 LLM에 위임)
-    - pattern: "docs/"
-      category: "Doc"
-      exclude_extensions: [".py", ".js", ".ts", ".rb", ".go", ".rs", ".java", ".sh"]
-    - pattern: "doc/"
-      category: "Doc"
-      exclude_extensions: [".py", ".js", ".ts", ".rb", ".go", ".rs", ".java", ".sh"]
-    - pattern: "documentation/"
-      category: "Doc"
-      exclude_extensions: [".py", ".js", ".ts", ".rb", ".go", ".rs", ".java", ".sh"]
-    # Asset (소스 확장자는 LLM에 위임)
-    - pattern: "assets/"
-      category: "Asset"
-      exclude_extensions: [".py", ".js", ".ts", ".jsx", ".tsx", ".rb", ".go", ".rs", ".java", ".sh"]
-    - pattern: "resources/"
-      category: "Asset"
-      exclude_extensions: [".py", ".js", ".ts", ".jsx", ".tsx", ".rb", ".go", ".rs", ".java", ".sh"]
-    - pattern: "static/"
-      category: "Asset"
-      exclude_extensions: [".py", ".js", ".ts", ".jsx", ".tsx", ".rb", ".go", ".rs", ".java", ".sh"]
-    - pattern: "public/"
-      category: "Asset"
-      exclude_extensions: [".py", ".js", ".ts", ".jsx", ".tsx", ".rb", ".go", ".rs", ".java", ".sh"]
-    - pattern: "images/"
-      category: "Asset"
-    - pattern: "fonts/"
-      category: "Asset"
-    - pattern: "i18n/"
-      category: "Asset"
-    - pattern: "locales/"
-      category: "Asset"
-    - pattern: "locale/"
-      category: "Asset"
-    # Build
-    - pattern: "build/scripts/"
-      category: "Build"
-    - pattern: "cmake/"
-      category: "Build"
-    # Source (최하위 우선순위)
-    - pattern: "src/"
-      category: "Source"
-    - pattern: "lib/"
-      category: "Source"
-    - pattern: "app/"
-      category: "Source"
-    - pattern: "pkg/"
-      category: "Source"
-    - pattern: "cmd/"
-      category: "Source"
-    - pattern: "internal/"
-      category: "Source"
-
-  # 소스코드 확장자 목록
-  source_extensions:
-    - ".py"
-    - ".js"
-    - ".ts"
-    - ".jsx"
-    - ".tsx"
-    - ".java"
-    - ".kt"
-    - ".kts"
-    - ".cpp"
-    - ".cc"
-    - ".cxx"
-    - ".c"
-    - ".h"
-    - ".hpp"
-    - ".hxx"
-    - ".cs"
-    - ".go"
-    - ".rs"
-    - ".rb"
-    - ".php"
-    - ".swift"
-    - ".m"
-    - ".mm"
-    - ".scala"
-    - ".clj"
-    - ".cljs"
-    - ".erl"
-    - ".ex"
-    - ".exs"
-    - ".lua"
-    - ".r"
-    - ".R"
-    - ".jl"
-    - ".dart"
-    - ".v"
-    - ".zig"
-    - ".sh"
-    - ".bash"
-    - ".zsh"
-    - ".fish"
-    - ".ps1"
-    - ".bat"
-    - ".cmd"
-    - ".sql"
-    - ".graphql"
-    - ".gql"
-    - ".proto"
-
-  # 자동 생성 코드 감지 패턴 (파일 상단 10줄에서 검사)
+# -----------------------------------------------------------------------------
+# 카테고리에 종속되지 않는 전역 분류 메타
+# -----------------------------------------------------------------------------
+rule_meta:
+  # 자동 생성 코드 감지 패턴 (파일 상단 10줄에서 검사 → "generated" 태그 부착)
   generated_code_patterns:
     - "AUTO-GENERATED"
     - "AUTO GENERATED"
@@ -428,33 +412,68 @@ rules:
     - "# Code generated"
 
 # -----------------------------------------------------------------------------
-# Git history 기반 공통부/가변부 분석 (선택 — repos 비어 있으면 자동 비활성)
+# LLM 프롬프트 템플릿
 #
-# 동작:
-#   - 각 파일의 git history를 수집하여 JSON 레포트에 임베드한다.
-#   - HTML 레포트의 슬라이더(N일, 기준 커밋수 K)로 클라이언트사이드에서 실시간 분류:
-#       commits_in_window < K  →  공통부
-#       commits_in_window >= K →  가변부
-#       매핑 없음/git 트래킹 안 됨 → git-미분류
-#   - git 명령 없음/repo 접근 실패는 조용히 fallback (분류 자체는 항상 성공).
+# 본문은 자유롭게 편집 가능. 다음 플레이스홀더는 시스템이 자동 치환한다:
+#   {{categories_block}}  — 카테고리 정의 블록 (이름/설명/예시) 자동 생성
+#   {{response_format}}   — JSON 응답 포맷 명세 (코드 보호 — 누락 시 자동 부착)
+#   {{file_list}}         — (classify) 분류 대상 파일 목록
+#   {{context_examples}}  — (classify) 이미 분류된 파일 컨텍스트
+#   {{batch}}             — (verify) 검증 대상 배치
+#
+# {{response_format}}을 system_prompt에서 빼면 시스템이 끝에 자동 부착하여
+# JSON 응답 포맷이 항상 보호된다.
+# -----------------------------------------------------------------------------
+prompts:
+  classify:
+    system_prompt: |
+      너는 소프트웨어 프로젝트 파일 분류기다.
+      주어진 파일들을 아래 정의된 카테고리 중 하나로 분류하라.
+
+      {{categories_block}}
+
+      ## 분류 원칙
+      1. 파일 경로, 파일명, 프리뷰 내용을 종합적으로 고려하라.
+      2. 확신이 높으면 confidence=high, 경로와 내용이 맞지 않는 등 애매하면 medium, 판단 근거가 부족하면 low.
+      3. 자체 테스트 코드는 Test, 외부 테스트 프레임워크는 Vendor.
+      4. 빌드 산출물은 Others (빌드 스크립트·설정은 Build).
+
+      {{response_format}}
+    user_prompt_template: |
+      {{context_examples}}
+      ## 분류 대상
+      {{file_list}}
+
+  verify:
+    system_prompt: |
+      너는 소프트웨어 프로젝트 파일 분류 검증자다.
+      각 파일에 대해 현재 분류가 올바른지 판단하라.
+
+      {{categories_block}}
+
+      {{response_format}}
+    user_prompt_template: |
+      다음 파일들은 경로 기반으로 분류되었다. 각 파일의 분류가 올바른지 검증하라.
+
+      {{batch}}
+
+# -----------------------------------------------------------------------------
+# Git history 기반 공통부/가변부 분석 (선택 — repos 비어 있으면 자동 비활성)
 # -----------------------------------------------------------------------------
 git_analysis:
-  enabled: false                          # repos가 비어 있으면 사실상 비활성
-  repos: []                               # 예시:
-    # - path: "."                          # 프로젝트 루트 기준 폴더 (POSIX)
-    #   repo_root: "."                     # .git이 있는 위치
-    #   branch: null                       # null이면 현재 HEAD
-    # - path: "frontend/"
-    #   repo_root: "frontend/"
-    #   branch: "main"
-  collection_window_days: 365             # 수집 범위 (HTML 슬라이더의 max)
-  default_window_days: 30                 # 슬라이더 N의 초기값
-  default_commit_threshold: 5             # 슬라이더 K의 초기값
-  max_commits_per_file: 500               # 페이로드 안전장치 (최신 N개만 보존)
-  no_merges: true                         # 머지 커밋 제외
-  first_parent: false                     # main의 first-parent만 (기본 off)
-  per_repo_timeout_seconds: 60            # repo별 git log 타임아웃
-  parallel_workers: 4                     # repo별 ThreadPoolExecutor
+  enabled: false
+  repos: []
+    # - path: "."
+    #   repo_root: "."
+    #   branch: null
+  collection_window_days: 365
+  default_window_days: 30
+  default_commit_threshold: 5
+  max_commits_per_file: 500
+  no_merges: true
+  first_parent: false
+  per_repo_timeout_seconds: 60
+  parallel_workers: 4
 
 # -----------------------------------------------------------------------------
 # 출력 설정

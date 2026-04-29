@@ -286,7 +286,7 @@ class TestRunGitAnalysis:
         base_cfg = (Path(__file__).resolve().parent.parent / "config_default.yaml").read_text("utf-8")
         # enabled: false → enabled: true, repos: [] → 단일 매핑
         modified = base_cfg.replace(
-            "git_analysis:\n  enabled: false                          # repos가 비어 있으면 사실상 비활성\n  repos: []",
+            "git_analysis:\n  enabled: false\n  repos: []",
             "git_analysis:\n  enabled: true\n  repos:\n    - path: \".\"\n      repo_root: \".\"\n      branch: null",
         )
         custom_cfg = tmp_path / "cfg.yaml"
@@ -327,7 +327,7 @@ class TestRunGitAnalysis:
         out = tmp_path / "out"
         base_cfg = (Path(__file__).resolve().parent.parent / "config_default.yaml").read_text("utf-8")
         modified = base_cfg.replace(
-            "git_analysis:\n  enabled: false                          # repos가 비어 있으면 사실상 비활성\n  repos: []",
+            "git_analysis:\n  enabled: false\n  repos: []",
             "git_analysis:\n  enabled: true\n  repos:\n    - path: \".\"\n      repo_root: \".\"",
         )
         custom_cfg = tmp_path / "cfg.yaml"

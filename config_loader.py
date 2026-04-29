@@ -1,7 +1,12 @@
-"""YAML 설정 로더 + 검증 (plan.md §4)."""
+"""YAML 설정 로더 + 검증 (plan.md §4).
+
+신 형식: 카테고리는 사용자가 list로 정의하며 각 카테고리가 자기 룰·예시·색을 들고 있다.
+LLM 프롬프트도 yaml의 prompts 섹션에서 사용자 정의 가능하다.
+"""
 
 from __future__ import annotations
 
+import colorsys
 import os
 import re
 from dataclasses import dataclass, field
@@ -10,7 +15,7 @@ from typing import Any, Optional
 
 import yaml
 
-from models import Category, LLMProviderConfig
+from models import CategorySpec, LLMProviderConfig
 
 
 # ─────────────────────────────────────────────────────────
@@ -53,18 +58,38 @@ class LoggingConfig:
 class PathRule:
     """경로 기반 룰. exclude_extensions가 있으면 해당 확장자는 매칭에서 제외한다."""
     pattern: str
-    category: Category
     exclude_extensions: list[str] = field(default_factory=list)
 
 
 @dataclass
-class RuleConfig:
-    extension: dict[str, Category]
-    filename: dict[str, Category]
-    filename_pattern: list[tuple[re.Pattern, Category]]
-    path: list[PathRule]
-    source_extensions: set[str]
-    generated_code_patterns: list[str]
+class CategoryRules:
+    """카테고리별 분류 룰. 카테고리 우선순위 = AppConfig.categories 순서."""
+    extensions: list[str] = field(default_factory=list)
+    filenames: list[str] = field(default_factory=list)
+    filename_patterns: list[re.Pattern] = field(default_factory=list)
+    paths: list[PathRule] = field(default_factory=list)
+
+
+@dataclass
+class CategoryDefinition:
+    """카테고리 메타(spec) + 그 카테고리의 분류 룰을 한 자리에."""
+    spec: CategorySpec
+    rules: CategoryRules
+
+
+@dataclass
+class RuleMeta:
+    """카테고리에 속하지 않는 전역 분류 메타."""
+    generated_code_patterns: list[str] = field(default_factory=list)
+
+
+@dataclass
+class PromptTemplates:
+    """LLM 프롬프트 템플릿. 본문은 사용자 자유, 응답 포맷은 코드가 자동 부착."""
+    classify_system: str
+    classify_user: str
+    verify_system: str
+    verify_user: str
 
 
 @dataclass
@@ -98,8 +123,10 @@ class AppConfig:
     llm: LLMProviderConfig
     collector: CollectorConfig
     prompt: PromptConfig
-    categories: dict[str, str]
-    rules: RuleConfig
+    categories: list[CategoryDefinition]    # 사용자 정의 (순서 = 매칭 우선순위)
+    fallback_category: str                   # 알 수 없는 카테고리 / 분류 실패 시 대피처
+    rule_meta: RuleMeta
+    prompts: PromptTemplates
     output: OutputConfig
     logging: LoggingConfig
     git_analysis: GitAnalysisConfig = field(default_factory=GitAnalysisConfig)
@@ -109,6 +136,18 @@ class AppConfig:
     verbose: bool = False
     project_root: str = ""
     config_path: str = ""
+
+    def find_category(self, name: str) -> Optional[CategorySpec]:
+        for c in self.categories:
+            if c.spec.name == name:
+                return c.spec
+        return None
+
+    def category_names(self) -> list[str]:
+        return [c.spec.name for c in self.categories]
+
+    def category_specs(self) -> list[CategorySpec]:
+        return [c.spec for c in self.categories]
 
 
 # ─────────────────────────────────────────────────────────
@@ -130,10 +169,31 @@ def load_config(yaml_path: str, cli_overrides: Optional[dict] = None) -> AppConf
     if not isinstance(raw, dict):
         raise ValueError(f"YAML 루트는 매핑이어야 함: {yaml_path}")
 
+    legacy = _detect_legacy_format(raw)
+    if legacy:
+        raise ValueError(
+            "옛 YAML 형식이 감지되었습니다. 카테고리·룰·프롬프트가 신 형식으로 이전되었습니다.\n"
+            f"  감지: {legacy}\n"
+            "  해결: `python main.py --init-config`로 기본 설정 파일을 생성한 뒤 "
+            "categories 리스트와 prompts 섹션을 자기 도메인에 맞게 편집하세요."
+        )
+
     _validate_yaml(raw)
 
     llm_cfg = _resolve_llm_config(raw, cli_overrides)
-    rules_cfg = _parse_rules(raw["rules"])
+    categories = _parse_categories(raw["categories"])
+    rule_meta = _parse_rule_meta(raw.get("rule_meta", {}))
+    prompts = _parse_prompts(raw.get("prompts", {}) or raw.get("llm_prompts", {}))
+
+    fallback = raw.get("fallback_category")
+    if not fallback:
+        raise ValueError("YAML 필수 키 누락: fallback_category")
+    fallback = str(fallback)
+    if fallback not in {c.spec.name for c in categories}:
+        raise ValueError(
+            f"fallback_category '{fallback}'은 categories에 없는 이름입니다. "
+            f"유효 값: {[c.spec.name for c in categories]}"
+        )
 
     collector_raw = raw.get("collector", {})
     collector_cfg = CollectorConfig(
@@ -167,11 +227,6 @@ def load_config(yaml_path: str, cli_overrides: Optional[dict] = None) -> AppConf
         backup_count=int(logging_raw.get("backup_count", 3)),
     )
 
-    categories = {str(k): str(v) for k, v in raw["categories"].items()}
-    for name in categories:
-        # 카테고리 이름 검증 (오타 방지)
-        Category.from_string(name)
-
     git_cfg = _parse_git_analysis(raw.get("git_analysis"))
 
     overrides = cli_overrides or {}
@@ -180,7 +235,9 @@ def load_config(yaml_path: str, cli_overrides: Optional[dict] = None) -> AppConf
         collector=collector_cfg,
         prompt=prompt_cfg,
         categories=categories,
-        rules=rules_cfg,
+        fallback_category=fallback,
+        rule_meta=rule_meta,
+        prompts=prompts,
         output=output_cfg,
         logging=logging_cfg,
         git_analysis=git_cfg,
@@ -220,25 +277,46 @@ def get_default_config_path() -> str:
 
 
 # ─────────────────────────────────────────────────────────
-# 내부
+# 내부 — 검증
 # ─────────────────────────────────────────────────────────
 
+def _detect_legacy_format(raw: dict) -> Optional[str]:
+    """옛 형식이면 감지된 위치를 반환, 신 형식이면 None.
+
+    옛 형식의 결정적 시그니처:
+    - categories가 dict (신: list)
+    - rules가 글로벌 dict로 extension/filename/path를 들고 있음 (신: 각 카테고리가 rules 보유)
+    - rules.source_extensions (신 형식엔 없음)
+    """
+    if isinstance(raw.get("categories"), dict):
+        return "categories가 dict 형태입니다 (신 형식: 리스트)."
+    rules = raw.get("rules")
+    if isinstance(rules, dict) and any(
+        k in rules for k in ("extension", "filename", "path", "source_extensions")
+    ):
+        return ("rules가 글로벌 dict로 정의되어 있습니다 "
+                "(신 형식: categories[].rules로 각 카테고리가 자기 룰을 보유).")
+    return None
+
+
 def _validate_yaml(raw: dict) -> None:
-    required_top = ["categories", "rules", "output", "logging"]
+    required_top = ["categories", "fallback_category", "output", "logging"]
     missing = [k for k in required_top if k not in raw]
     if missing:
         raise ValueError(f"YAML 필수 키 누락: {missing}")
 
-    required_rules = ["extension", "filename", "path"]
-    missing_rules = [k for k in required_rules if k not in raw["rules"]]
-    if missing_rules:
-        raise ValueError(f"YAML rules 하위 필수 키 누락: {missing_rules}")
+    if not isinstance(raw["categories"], list) or not raw["categories"]:
+        raise ValueError("categories는 비어 있지 않은 list여야 합니다.")
 
     required_output = ["directory", "json_filename", "html_filename", "log_filename"]
     missing_output = [k for k in required_output if k not in raw["output"]]
     if missing_output:
         raise ValueError(f"YAML output 하위 필수 키 누락: {missing_output}")
 
+
+# ─────────────────────────────────────────────────────────
+# 내부 — LLM 설정
+# ─────────────────────────────────────────────────────────
 
 def _resolve_llm_config(raw: dict, cli_overrides: Optional[dict]) -> LLMProviderConfig:
     llm_raw = raw.get("llm", {})
@@ -297,6 +375,149 @@ def _resolve_llm_config(raw: dict, cli_overrides: Optional[dict]) -> LLMProvider
         retry_base_delay=retry_base_delay,
     )
 
+
+# ─────────────────────────────────────────────────────────
+# 내부 — 카테고리 파싱
+# ─────────────────────────────────────────────────────────
+
+_HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+
+
+def _auto_color(idx: int, total: int) -> str:
+    """N개 카테고리에 HSL 균등 분포로 가독성 좋은 중간 톤 색을 부여."""
+    if total <= 0:
+        total = 1
+    hue = (idx / total)  # 0..1
+    r, g, b = colorsys.hls_to_rgb(hue, 0.55, 0.55)
+    return "#{:02x}{:02x}{:02x}".format(int(r * 255), int(g * 255), int(b * 255))
+
+
+def _parse_categories(raw_list: Any) -> list[CategoryDefinition]:
+    """categories yaml 섹션을 CategoryDefinition 리스트로 파싱.
+
+    - 각 항목은 dict이며 name 필수.
+    - color 미지정 시 자동 팔레트로 채움.
+    - filename_patterns 정규식 컴파일 실패 시 ValueError.
+    - 같은 이름 중복 시 ValueError.
+    """
+    if not isinstance(raw_list, list):
+        raise ValueError("categories는 list여야 합니다.")
+    if not raw_list:
+        raise ValueError("categories는 최소 1개 이상의 항목이 필요합니다.")
+
+    seen_names: set[str] = set()
+    definitions: list[CategoryDefinition] = []
+    total = len(raw_list)
+
+    for idx, entry in enumerate(raw_list):
+        if not isinstance(entry, dict):
+            raise ValueError(f"categories[{idx}]는 dict여야 합니다: {entry!r}")
+        name = entry.get("name")
+        if not name or not isinstance(name, str):
+            raise ValueError(f"categories[{idx}]에 name(문자열)이 필요합니다: {entry!r}")
+        if name in seen_names:
+            raise ValueError(f"categories에 중복된 name: {name!r}")
+        seen_names.add(name)
+
+        description = str(entry.get("description", ""))
+        color = entry.get("color")
+        if color:
+            color = str(color).strip()
+            if not _HEX_COLOR_RE.match(color):
+                raise ValueError(
+                    f"categories[{idx}].color는 #RRGGBB 형식이어야 합니다: {color!r}"
+                )
+        else:
+            color = _auto_color(idx, total)
+
+        examples = tuple(str(x) for x in (entry.get("examples", []) or []))
+        counter_examples = tuple(str(x) for x in (entry.get("counter_examples", []) or []))
+
+        spec = CategorySpec(
+            name=name,
+            description=description,
+            color=color,
+            examples=examples,
+            counter_examples=counter_examples,
+        )
+
+        rules_raw = entry.get("rules", {}) or {}
+        if not isinstance(rules_raw, dict):
+            raise ValueError(f"categories[{idx}].rules는 dict여야 합니다: {rules_raw!r}")
+        rules = _parse_category_rules(rules_raw, ctx=f"categories[{idx}]({name})")
+
+        definitions.append(CategoryDefinition(spec=spec, rules=rules))
+
+    return definitions
+
+
+def _parse_category_rules(raw: dict, ctx: str) -> CategoryRules:
+    extensions = [str(e).lower() for e in (raw.get("extensions", []) or [])]
+    filenames = [str(f) for f in (raw.get("filenames", []) or [])]
+
+    filename_patterns: list[re.Pattern] = []
+    for i, p in enumerate(raw.get("filename_patterns", []) or []):
+        try:
+            filename_patterns.append(re.compile(str(p)))
+        except re.error as e:
+            raise ValueError(f"{ctx}.filename_patterns[{i}] 정규식 오류 ({p!r}): {e}") from e
+
+    paths_raw = raw.get("paths", []) or []
+    if not isinstance(paths_raw, list):
+        raise ValueError(f"{ctx}.paths는 list여야 합니다: {paths_raw!r}")
+    paths: list[PathRule] = []
+    for i, p in enumerate(paths_raw):
+        if not isinstance(p, dict):
+            raise ValueError(f"{ctx}.paths[{i}]는 dict여야 합니다: {p!r}")
+        pattern = p.get("pattern")
+        if not pattern:
+            raise ValueError(f"{ctx}.paths[{i}]에 pattern이 필요합니다: {p!r}")
+        exclude = p.get("exclude_extensions", []) or []
+        paths.append(PathRule(
+            pattern=str(pattern),
+            exclude_extensions=[str(e).lower() for e in exclude],
+        ))
+
+    return CategoryRules(
+        extensions=extensions,
+        filenames=filenames,
+        filename_patterns=filename_patterns,
+        paths=paths,
+    )
+
+
+def _parse_rule_meta(raw: Any) -> RuleMeta:
+    if raw is None:
+        return RuleMeta()
+    if not isinstance(raw, dict):
+        raise ValueError(f"rule_meta는 dict여야 합니다: {raw!r}")
+    patterns = [str(p) for p in (raw.get("generated_code_patterns", []) or [])]
+    return RuleMeta(generated_code_patterns=patterns)
+
+
+def _parse_prompts(raw: Any) -> PromptTemplates:
+    """prompts 섹션을 파싱. 누락된 키는 기본 템플릿으로 채운다."""
+    if raw is None:
+        raw = {}
+    if not isinstance(raw, dict):
+        raise ValueError(f"prompts 섹션은 dict여야 합니다: {raw!r}")
+
+    classify_raw = raw.get("classify", {}) or {}
+    verify_raw = raw.get("verify", {}) or {}
+    if not isinstance(classify_raw, dict) or not isinstance(verify_raw, dict):
+        raise ValueError("prompts.classify와 prompts.verify는 dict여야 합니다.")
+
+    return PromptTemplates(
+        classify_system=str(classify_raw.get("system_prompt", "")),
+        classify_user=str(classify_raw.get("user_prompt_template", "")),
+        verify_system=str(verify_raw.get("system_prompt", "")),
+        verify_user=str(verify_raw.get("user_prompt_template", "")),
+    )
+
+
+# ─────────────────────────────────────────────────────────
+# 내부 — git_analysis
+# ─────────────────────────────────────────────────────────
 
 def _normalize_repo_path(p: str) -> str:
     """프로젝트 루트 기준 POSIX 상대경로로 정규화. 절대경로 허용 안 함(설정 파일은 상대경로 컨벤션)."""
@@ -374,62 +595,4 @@ def _parse_git_analysis(raw: Any) -> GitAnalysisConfig:
         first_parent=bool(raw.get("first_parent", False)),
         per_repo_timeout_seconds=int(raw.get("per_repo_timeout_seconds", 60)),
         parallel_workers=max(1, int(raw.get("parallel_workers", 4))),
-    )
-
-
-def _parse_rules(raw_rules: dict) -> RuleConfig:
-    extension = {
-        str(k).lower(): Category.from_string(str(v))
-        for k, v in (raw_rules.get("extension", {}) or {}).items()
-    }
-
-    filename = {
-        str(k): Category.from_string(str(v))
-        for k, v in (raw_rules.get("filename", {}) or {}).items()
-    }
-
-    filename_pattern: list[tuple[re.Pattern, Category]] = []
-    for entry in raw_rules.get("filename_pattern", []) or []:
-        if not isinstance(entry, dict):
-            raise ValueError(f"filename_pattern 항목은 dict여야 함: {entry!r}")
-        pattern = entry.get("pattern")
-        category = entry.get("category")
-        if not pattern or not category:
-            raise ValueError(f"filename_pattern 항목에 pattern/category 필요: {entry!r}")
-        try:
-            compiled = re.compile(str(pattern))
-        except re.error as e:
-            raise ValueError(f"filename_pattern 정규식 오류 ({pattern!r}): {e}") from e
-        filename_pattern.append((compiled, Category.from_string(str(category))))
-
-    path_rules: list[PathRule] = []
-    for entry in raw_rules.get("path", []) or []:
-        if not isinstance(entry, dict):
-            raise ValueError(f"path 룰 항목은 dict여야 함: {entry!r}")
-        pattern = entry.get("pattern")
-        category = entry.get("category")
-        if not pattern or not category:
-            raise ValueError(f"path 룰 항목에 pattern/category 필요: {entry!r}")
-        exclude = entry.get("exclude_extensions", []) or []
-        path_rules.append(PathRule(
-            pattern=str(pattern),
-            category=Category.from_string(str(category)),
-            exclude_extensions=[str(e).lower() for e in exclude],
-        ))
-
-    source_extensions = {
-        str(e).lower() for e in (raw_rules.get("source_extensions", []) or [])
-    }
-
-    generated_code_patterns = [
-        str(p) for p in (raw_rules.get("generated_code_patterns", []) or [])
-    ]
-
-    return RuleConfig(
-        extension=extension,
-        filename=filename,
-        filename_pattern=filename_pattern,
-        path=path_rules,
-        source_extensions=source_extensions,
-        generated_code_patterns=generated_code_patterns,
     )

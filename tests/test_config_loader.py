@@ -1,4 +1,4 @@
-"""config_loader.py 테스트."""
+"""config_loader.py 테스트 (신 YAML 스키마)."""
 
 from __future__ import annotations
 
@@ -10,20 +10,27 @@ import pytest
 
 from config_loader import (
     AppConfig,
+    CategoryDefinition,
+    CategoryRules,
     CollectorConfig,
     GitAnalysisConfig,
     PathRule,
+    PromptTemplates,
     RepoMapping,
-    RuleConfig,
+    RuleMeta,
+    _auto_color,
+    _detect_legacy_format,
     _normalize_repo_path,
+    _parse_categories,
     _parse_git_analysis,
-    _parse_rules,
+    _parse_prompts,
+    _parse_rule_meta,
     _resolve_llm_config,
     _validate_yaml,
     get_default_config_path,
     load_config,
 )
-from models import Category
+from models import CategorySpec
 
 
 MINIMAL_YAML = dedent("""
@@ -34,23 +41,14 @@ MINIMAL_YAML = dedent("""
           model: "claude-sonnet-4-20250514"
           api_key_env: "TEST_API_KEY_DOES_NOT_EXIST"
     categories:
-      Source: "desc"
-      Vendor: "desc"
-      Build: "desc"
-      Config: "desc"
-      Infra: "desc"
-      Test: "desc"
-      Asset: "desc"
-      Doc: "desc"
-      Others: "desc"
-    rules:
-      extension:
-        ".png": "Asset"
-      filename:
-        "Makefile": "Build"
-      path:
-        - pattern: "src/"
-          category: "Source"
+      - name: "Source"
+        description: "src code"
+        rules:
+          paths:
+            - pattern: "src/"
+      - name: "Others"
+        description: "fallback"
+    fallback_category: "Others"
     output:
       directory: "./out"
       json_filename: "r.json"
@@ -70,34 +68,98 @@ def _write(tmp: Path, name: str, content: str) -> Path:
     return p
 
 
+# ─────────────────────────────────────────────────────────
+# 검증 + 옛 형식 감지
+# ─────────────────────────────────────────────────────────
+
 class TestValidateYaml:
-    def test_all_required_keys_pass(self):
-        _validate_yaml({
-            "categories": {}, "rules": {"extension": {}, "filename": {}, "path": []},
-            "output": {"directory": "a", "json_filename": "b", "html_filename": "c", "log_filename": "d"},
+    def _ok_raw(self):
+        return {
+            "categories": [{"name": "X"}],
+            "fallback_category": "X",
+            "output": {"directory": "a", "json_filename": "b",
+                        "html_filename": "c", "log_filename": "d"},
             "logging": {},
-        })
+        }
+
+    def test_all_required_keys_pass(self):
+        _validate_yaml(self._ok_raw())
 
     def test_missing_top_level_key_raises(self):
+        raw = self._ok_raw()
+        del raw["fallback_category"]
         with pytest.raises(ValueError, match="필수 키 누락"):
-            _validate_yaml({"categories": {}, "rules": {}, "output": {}})
+            _validate_yaml(raw)
 
-    def test_missing_rules_subkey_raises(self):
-        with pytest.raises(ValueError, match="rules 하위"):
-            _validate_yaml({
-                "categories": {}, "rules": {"extension": {}},
-                "output": {"directory": "a", "json_filename": "b", "html_filename": "c", "log_filename": "d"},
-                "logging": {},
-            })
+    def test_categories_must_be_nonempty_list(self):
+        raw = self._ok_raw()
+        raw["categories"] = []
+        with pytest.raises(ValueError, match="비어 있지 않은 list"):
+            _validate_yaml(raw)
 
     def test_missing_output_subkey_raises(self):
+        raw = self._ok_raw()
+        raw["output"] = {"directory": "a"}
         with pytest.raises(ValueError, match="output 하위"):
-            _validate_yaml({
-                "categories": {}, "rules": {"extension": {}, "filename": {}, "path": []},
-                "output": {"directory": "a"},
-                "logging": {},
-            })
+            _validate_yaml(raw)
 
+
+class TestDetectLegacyFormat:
+    def test_legacy_categories_dict_detected(self):
+        msg = _detect_legacy_format({"categories": {"Source": "desc"}})
+        assert msg is not None
+        assert "dict" in msg
+
+    def test_legacy_global_rules_detected(self):
+        msg = _detect_legacy_format({
+            "categories": [],
+            "rules": {"extension": {".py": "Source"}},
+        })
+        assert msg is not None
+        assert "글로벌" in msg
+
+    def test_legacy_source_extensions_detected(self):
+        msg = _detect_legacy_format({
+            "categories": [],
+            "rules": {"source_extensions": [".py"]},
+        })
+        assert msg is not None
+
+    def test_new_format_returns_none(self):
+        raw = {
+            "categories": [{"name": "X", "rules": {}}],
+            "fallback_category": "X",
+        }
+        assert _detect_legacy_format(raw) is None
+
+    def test_load_config_rejects_legacy_yaml_with_helpful_message(self, tmp_path):
+        legacy = dedent("""
+            categories:
+              Source: "desc"
+              Others: "desc"
+            rules:
+              extension:
+                ".py": "Source"
+              filename: {}
+              path: []
+            output:
+              directory: "."
+              json_filename: "r.json"
+              html_filename: "r.html"
+              log_filename: "r.log"
+            logging: {}
+        """)
+        p = _write(tmp_path, "old.yaml", legacy)
+        with pytest.raises(ValueError) as exc:
+            load_config(str(p))
+        msg = str(exc.value)
+        assert "옛 YAML 형식" in msg
+        assert "init-config" in msg
+
+
+# ─────────────────────────────────────────────────────────
+# LLM 설정
+# ─────────────────────────────────────────────────────────
 
 class TestResolveLLMConfig:
     def test_provider_defaults_apply(self):
@@ -151,15 +213,10 @@ class TestResolveLLMConfig:
                 },
             }
         }
-        # CLI 우선
         cfg = _resolve_llm_config(raw, {"api_key": "cli-key"})
         assert cfg.api_key == "cli-key"
-
-        # YAML 우선 (CLI 없음)
         cfg = _resolve_llm_config(raw, None)
         assert cfg.api_key == "yaml-key"
-
-        # 환경변수 (YAML/CLI 없음)
         raw["llm"]["api_key"] = None
         cfg = _resolve_llm_config(raw, None)
         assert cfg.api_key == "env-key"
@@ -170,80 +227,141 @@ class TestResolveLLMConfig:
             _resolve_llm_config(raw, None)
 
 
-class TestParseRules:
-    def test_extension_and_filename(self):
-        rules = _parse_rules({
-            "extension": {".png": "Asset"},
-            "filename": {"Makefile": "Build"},
-            "path": [],
+# ─────────────────────────────────────────────────────────
+# 카테고리 파싱
+# ─────────────────────────────────────────────────────────
+
+class TestParseCategories:
+    def test_minimal_category(self):
+        defs = _parse_categories([{"name": "X", "description": "d"}])
+        assert len(defs) == 1
+        assert defs[0].spec.name == "X"
+        assert defs[0].spec.description == "d"
+        assert defs[0].spec.color.startswith("#")  # 자동 채움
+        assert defs[0].rules.extensions == []
+        assert defs[0].rules.paths == []
+
+    def test_explicit_color_used(self):
+        defs = _parse_categories([{"name": "X", "color": "#abcdef"}])
+        assert defs[0].spec.color == "#abcdef"
+
+    def test_invalid_color_format_raises(self):
+        with pytest.raises(ValueError, match="#RRGGBB"):
+            _parse_categories([{"name": "X", "color": "red"}])
+
+    def test_auto_color_for_missing(self):
+        defs = _parse_categories([{"name": "A"}, {"name": "B"}, {"name": "C"}])
+        colors = [d.spec.color for d in defs]
+        # 모두 자동 — 서로 다른 색이어야 한다
+        assert len(set(colors)) == 3
+
+    def test_explicit_color_does_not_collide_with_auto(self):
+        """명시된 색은 그대로 두고, 미지정 슬롯에 자동 배정."""
+        defs = _parse_categories([
+            {"name": "A", "color": "#ff0000"},
+            {"name": "B"},  # 자동
+        ])
+        assert defs[0].spec.color == "#ff0000"
+        assert defs[1].spec.color != "#ff0000"
+
+    def test_duplicate_name_raises(self):
+        with pytest.raises(ValueError, match="중복된 name"):
+            _parse_categories([{"name": "X"}, {"name": "X"}])
+
+    def test_missing_name_raises(self):
+        with pytest.raises(ValueError, match="name"):
+            _parse_categories([{"description": "no name"}])
+
+    def test_rules_parsing(self):
+        defs = _parse_categories([{
+            "name": "Source",
+            "rules": {
+                "extensions": [".PY", ".js"],   # 소문자화 확인
+                "filenames": ["main.py"],
+                "filename_patterns": [r"^src_.+\.go$"],
+                "paths": [
+                    {"pattern": "src/"},
+                    {"pattern": "lib/", "exclude_extensions": [".MD"]},
+                ],
+            },
+        }])
+        r = defs[0].rules
+        assert ".py" in r.extensions and ".js" in r.extensions
+        assert r.filenames == ["main.py"]
+        assert r.filename_patterns[0].match("src_main.go")
+        assert len(r.paths) == 2
+        assert r.paths[1].exclude_extensions == [".md"]  # 소문자화
+
+    def test_invalid_filename_pattern_raises(self):
+        with pytest.raises(ValueError, match="정규식"):
+            _parse_categories([{
+                "name": "X",
+                "rules": {"filename_patterns": ["[invalid("]},
+            }])
+
+    def test_examples_and_counter_examples(self):
+        defs = _parse_categories([{
+            "name": "X",
+            "examples": ["a.py", "b.py"],
+            "counter_examples": ["c.py"],
+        }])
+        assert defs[0].spec.examples == ("a.py", "b.py")
+        assert defs[0].spec.counter_examples == ("c.py",)
+
+
+class TestParseRuleMeta:
+    def test_default_when_missing(self):
+        m = _parse_rule_meta(None)
+        assert m.generated_code_patterns == []
+
+    def test_patterns_loaded(self):
+        m = _parse_rule_meta({"generated_code_patterns": ["AUTO-GENERATED", "DO NOT EDIT"]})
+        assert m.generated_code_patterns == ["AUTO-GENERATED", "DO NOT EDIT"]
+
+
+class TestParsePrompts:
+    def test_default_when_missing(self):
+        p = _parse_prompts(None)
+        assert p.classify_system == ""
+        assert p.classify_user == ""
+        assert p.verify_system == ""
+        assert p.verify_user == ""
+
+    def test_full_loaded(self):
+        p = _parse_prompts({
+            "classify": {
+                "system_prompt": "sys-c",
+                "user_prompt_template": "user-c",
+            },
+            "verify": {
+                "system_prompt": "sys-v",
+                "user_prompt_template": "user-v",
+            },
         })
-        assert rules.extension[".png"] is Category.ASSET
-        assert rules.filename["Makefile"] is Category.BUILD
+        assert p.classify_system == "sys-c"
+        assert p.classify_user == "user-c"
+        assert p.verify_system == "sys-v"
+        assert p.verify_user == "user-v"
 
-    def test_extension_is_lowercased(self):
-        rules = _parse_rules({
-            "extension": {".PNG": "Asset"},
-            "filename": {},
-            "path": [],
-        })
-        assert ".png" in rules.extension
-        assert ".PNG" not in rules.extension
 
-    def test_path_rule_with_exclude_extensions(self):
-        rules = _parse_rules({
-            "extension": {},
-            "filename": {},
-            "path": [
-                {"pattern": "docs/", "category": "Doc",
-                 "exclude_extensions": [".py", ".JS"]},
-            ],
-        })
-        pr = rules.path[0]
-        assert isinstance(pr, PathRule)
-        assert pr.pattern == "docs/"
-        assert pr.category is Category.DOC
-        # exclude_extensions는 소문자화
-        assert ".py" in pr.exclude_extensions
-        assert ".js" in pr.exclude_extensions
+class TestAutoColor:
+    def test_returns_hex_color(self):
+        c = _auto_color(0, 9)
+        assert c.startswith("#")
+        assert len(c) == 7
 
-    def test_path_rule_without_exclude_extensions_has_empty_list(self):
-        rules = _parse_rules({
-            "extension": {},
-            "filename": {},
-            "path": [{"pattern": "src/", "category": "Source"}],
-        })
-        assert rules.path[0].exclude_extensions == []
+    def test_distinct_for_different_indexes(self):
+        colors = {_auto_color(i, 9) for i in range(9)}
+        assert len(colors) == 9
 
-    def test_filename_pattern_compiles_regex(self):
-        rules = _parse_rules({
-            "extension": {},
-            "filename": {},
-            "path": [],
-            "filename_pattern": [
-                {"pattern": r"^Dockerfile\..+$", "category": "Infra"},
-            ],
-        })
-        regex, cat = rules.filename_pattern[0]
-        assert regex.match("Dockerfile.prod")
-        assert cat is Category.INFRA
+    def test_handles_total_zero(self):
+        c = _auto_color(0, 0)
+        assert c.startswith("#")
 
-    def test_invalid_category_raises_with_valid_list(self):
-        with pytest.raises(ValueError, match="알 수 없는 카테고리"):
-            _parse_rules({
-                "extension": {".png": "NotACategory"},
-                "filename": {},
-                "path": [],
-            })
 
-    def test_invalid_regex_raises(self):
-        with pytest.raises(ValueError, match="정규식 오류"):
-            _parse_rules({
-                "extension": {},
-                "filename": {},
-                "path": [],
-                "filename_pattern": [{"pattern": "[invalid(", "category": "Infra"}],
-            })
-
+# ─────────────────────────────────────────────────────────
+# load_config 통합
+# ─────────────────────────────────────────────────────────
 
 class TestLoadConfig:
     def test_minimal_yaml_loads_ok(self, tmp_path):
@@ -251,8 +369,9 @@ class TestLoadConfig:
         cfg = load_config(str(cfg_path))
         assert isinstance(cfg, AppConfig)
         assert cfg.llm.provider == "anthropic"
-        assert cfg.llm.model == "claude-sonnet-4-20250514"
         assert cfg.config_path == str(cfg_path.resolve())
+        assert cfg.category_names() == ["Source", "Others"]
+        assert cfg.fallback_category == "Others"
 
     def test_missing_file_raises(self, tmp_path):
         with pytest.raises(FileNotFoundError):
@@ -279,15 +398,40 @@ class TestLoadConfig:
         assert cfg.collector.skip_ignored_directories is False
 
     def test_default_config_yaml_loads(self):
-        """저장소의 config_default.yaml이 스키마에 맞는지 스모크 테스트."""
+        """저장소의 config_default.yaml이 신 스키마에 맞는지 스모크 테스트."""
         path = Path(__file__).resolve().parent.parent / "config_default.yaml"
         cfg = load_config(str(path))
         assert cfg.llm.provider == "anthropic"
-        # path rule에 exclude_extensions가 실제로 로드되는지 확인
-        docs_rule = next((r for r in cfg.rules.path if r.pattern == "docs/"), None)
-        assert docs_rule is not None
-        assert ".py" in docs_rule.exclude_extensions
+        # 9개 기본 카테고리가 모두 있다
+        names = cfg.category_names()
+        for n in ["Source", "Vendor", "Build", "Config", "Infra",
+                   "Test", "Asset", "Doc", "Others"]:
+            assert n in names, f"{n} 누락"
+        # fallback이 Others
+        assert cfg.fallback_category == "Others"
+        # 룰이 카테고리별로 분배되어 있다
+        source_def = next(c for c in cfg.categories if c.spec.name == "Source")
+        assert any(p.pattern == "src/" for p in source_def.rules.paths)
+        # 색이 채워져 있다
+        for c in cfg.categories:
+            assert c.spec.color.startswith("#")
+        # generated_code_patterns가 rule_meta로 옮겨져 있다
+        assert len(cfg.rule_meta.generated_code_patterns) > 0
+        # prompts 섹션이 로드된다
+        assert "분류" in cfg.prompts.classify_system
+        assert "검증" in cfg.prompts.verify_system
 
+    def test_fallback_category_must_exist(self, tmp_path):
+        bad = MINIMAL_YAML.replace('fallback_category: "Others"',
+                                    'fallback_category: "DoesNotExist"')
+        cfg_path = _write(tmp_path, "cfg.yaml", bad)
+        with pytest.raises(ValueError, match="fallback_category"):
+            load_config(str(cfg_path))
+
+
+# ─────────────────────────────────────────────────────────
+# git_analysis (기존 테스트 유지)
+# ─────────────────────────────────────────────────────────
 
 class TestParseGitAnalysis:
     def test_missing_section_returns_disabled_default(self):
@@ -300,7 +444,7 @@ class TestParseGitAnalysis:
     def test_repos_empty_means_inactive_even_if_enabled(self):
         cfg = _parse_git_analysis({"enabled": True, "repos": []})
         assert cfg.enabled is True
-        assert cfg.is_active is False  # repos 비면 비활성
+        assert cfg.is_active is False
 
     def test_basic_repo_mapping_parses(self):
         cfg = _parse_git_analysis({
@@ -314,7 +458,7 @@ class TestParseGitAnalysis:
         assert len(cfg.repos) == 2
         assert cfg.repos[0].path == "."
         assert cfg.repos[0].branch == "main"
-        assert cfg.repos[1].path == "frontend"  # 후행 / 제거
+        assert cfg.repos[1].path == "frontend"
         assert cfg.repos[1].branch is None
 
     def test_path_normalization(self):
@@ -324,7 +468,6 @@ class TestParseGitAnalysis:
                 {"path": "./sub/dir/", "repo_root": "sub\\dir"},
             ],
         })
-        # 선두 ./, 후행 /, 백슬래시 모두 정규화
         assert cfg.repos[0].path == "sub/dir"
         assert cfg.repos[0].repo_root == "sub/dir"
 
@@ -334,7 +477,7 @@ class TestParseGitAnalysis:
                 "enabled": True,
                 "repos": [
                     {"path": "frontend/"},
-                    {"path": "frontend"},  # 정규화 후 동일
+                    {"path": "frontend"},
                 ],
             })
 
@@ -412,17 +555,36 @@ class TestLoadConfigGitOverrides:
         assert cfg.skip_git is True
 
     def test_git_window_days_cli_override(self, tmp_path):
-        cfg_path = _write(tmp_path, "cfg.yaml", MINIMAL_YAML + "\ngit_analysis:\n  enabled: true\n  repos:\n    - path: .\n  collection_window_days: 365\n  default_window_days: 30\n")
+        cfg_path = _write(tmp_path, "cfg.yaml", MINIMAL_YAML + dedent("""
+            git_analysis:
+              enabled: true
+              repos:
+                - path: "."
+              collection_window_days: 365
+              default_window_days: 30
+        """))
         cfg = load_config(str(cfg_path), {"git_window_days": 90})
         assert cfg.git_analysis.default_window_days == 90
 
     def test_git_window_days_exceeds_collection_raises(self, tmp_path):
-        cfg_path = _write(tmp_path, "cfg.yaml", MINIMAL_YAML + "\ngit_analysis:\n  enabled: true\n  repos:\n    - path: .\n  collection_window_days: 30\n  default_window_days: 10\n")
+        cfg_path = _write(tmp_path, "cfg.yaml", MINIMAL_YAML + dedent("""
+            git_analysis:
+              enabled: true
+              repos:
+                - path: "."
+              collection_window_days: 30
+              default_window_days: 10
+        """))
         with pytest.raises(ValueError, match="collection_window_days"):
             load_config(str(cfg_path), {"git_window_days": 100})
 
     def test_git_commit_threshold_cli_override(self, tmp_path):
-        cfg_path = _write(tmp_path, "cfg.yaml", MINIMAL_YAML + "\ngit_analysis:\n  enabled: true\n  repos:\n    - path: .\n")
+        cfg_path = _write(tmp_path, "cfg.yaml", MINIMAL_YAML + dedent("""
+            git_analysis:
+              enabled: true
+              repos:
+                - path: "."
+        """))
         cfg = load_config(str(cfg_path), {"git_commit_threshold": 20})
         assert cfg.git_analysis.default_commit_threshold == 20
 
