@@ -3,7 +3,7 @@
 ## 1. 프로젝트 개요
 
 ### 목적
-소프트웨어 프로젝트의 모든 파일을 9개 카테고리(Source, Vendor, Build, Config, Infra, Test, Asset, Doc, Others)로 자동 분류하고, 결과를 HTML 레포트로 출력하는 CLI 프로그램을 개발한다.
+임의의 디렉토리를 받아 **사용자가 정의한 카테고리**로 모든 파일을 자동 분류하고 HTML/JSON 레포트를 생성하는 범용 CLI. 카테고리 이름·설명·색·룰·LLM 프롬프트가 모두 YAML 한 파일로 튜닝 가능하다. `config_default.yaml`은 소프트웨어 프로젝트용 9개 기본 카테고리(Source/Vendor/Build/Config/Infra/Test/Asset/Doc/Others)를 신 형식으로 제공한다.
 
 ### 기술 스택
 - **언어**: Python 3.10+
@@ -510,11 +510,14 @@ logging:
 
 ## 3. 데이터 모델 (models.py)
 
+> **갱신**: §18 "범용화 리팩터링"에 따라 `Category` enum은 제거되었다. 카테고리는 사용자 정의 `CategorySpec` 리스트이며 `ClassificationResult.category`는 문자열(`spec.name`)이다. 아래 옛 enum 정의는 역사적 맥락으로 남겨둔다.
+
 ```python
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Optional
 
+# (옛 형식 — 신 형식은 §18 참고)
 class Category(Enum):
     SOURCE = "Source"
     VENDOR = "Vendor"
@@ -1588,3 +1591,141 @@ N(윈도우 일수)와 K(기준 커밋수)는 HTML 슬라이더로 **클라이�
 | 새 프로바이더 추가 시 수정이 3파일(provider, registry, yaml)로 제한되는가 | ✅ llm_classifier, main, reporter, progress, logger 수정 불필요 |
 | 경로 룰의 exclude_extensions가 실제 오분류를 방지하는가 | ✅ docs/.py→Doc 대신 LLM으로 위임, vendor/.py→Vendor는 유지 (의도적) |
 | API 키 해석 우선순위가 일관되는가 (CLI > YAML > 환경변수) | ✅ _resolve_llm_config에서 단계적 오버라이드 |
+
+---
+
+## 18. 범용화 리팩터링 — 카테고리·룰·LLM 프롬프트의 사용자 정의
+
+### 18-1. 동기
+
+§1~§17은 9개 고정 카테고리 + 코드에 박힌 LLM 프롬프트를 전제로 한다. 사용자가 자기 도메인(보안 감사, 컴플라이언스, 데이터 파이프라인 등)에 맞는 카테고리와 프롬프트로 튜닝할 수 있도록 다음을 변경한다:
+
+1. `Category` enum을 제거하고 `CategorySpec`(`models.py`)으로 대체. `ClassificationResult.category`는 `str`.
+2. 각 카테고리가 자기 룰을 들고 있는 `CategoryDefinition`(`config_loader.py`).
+3. LLM 프롬프트는 `prompts.classify` / `prompts.verify` YAML 섹션. 본문은 자유, JSON 응답 포맷은 코드가 자동 부착해 파서를 보호.
+4. `fallback_category` 신규 필드 — 알 수 없는 카테고리/실패 시 대피처.
+5. 옛 형식(global `rules` dict, `categories: dict`) 감지 시 친절한 에러 + exit(1).
+
+공가변부(git history) 기능은 그대로 유지된다.
+
+### 18-2. 신 YAML 스키마 (요약)
+
+```yaml
+categories:
+  - name: "Source"
+    description: "..."
+    color: "#4a90e2"           # 옵션 — 미지정 시 자동 팔레트 (HSL 균등)
+    examples: ["src/main.py"]
+    counter_examples: ["docs/generate.py"]
+    rules:
+      extensions: [".py"]
+      filenames: ["main.py"]
+      filename_patterns: ["^src_.+\.go$"]
+      paths:
+        - pattern: "src/"
+        - pattern: "lib/"
+          exclude_extensions: [".md"]
+  - name: "Others"
+    rules: {}
+
+fallback_category: "Others"     # categories[].name 중 하나여야 함
+
+rule_meta:
+  generated_code_patterns: ["AUTO-GENERATED", "DO NOT EDIT"]
+
+prompts:
+  classify:
+    system_prompt: |
+      너는 보안 감사용 분류기다.
+      ...
+      {{categories_block}}
+      {{response_format}}
+    user_prompt_template: |
+      {{context_examples}}
+      ## 분류 대상
+      {{file_list}}
+  verify:
+    system_prompt: |
+      ...{{categories_block}}{{response_format}}
+    user_prompt_template: |
+      {{batch}}
+```
+
+### 18-3. 플레이스홀더
+
+| 키 | 의미 | 자동 부착 |
+|----|------|---------|
+| `{{categories_block}}` | 카테고리 정의(이름·설명·예시·반례) 자동 포맷팅 | system에 누락 시 끝에 부착 |
+| `{{response_format}}` | JSON 응답 포맷 (코드 상수, 변경 금지) | system에 누락 시 끝에 부착 |
+| `{{file_list}}` | classify의 분류 대상 배치 | classify user에서만 |
+| `{{context_examples}}` | classify의 high-confidence 컨텍스트 | classify user에서만 |
+| `{{batch}}` | verify의 검증 대상 배치 | verify user에서만 |
+
+알 수 없는 플레이스홀더는 빈 문자열로 정리되어 LLM에 그대로 새지 않는다.
+
+### 18-4. 카테고리 우선순위와 룰 평탄화
+
+각 카테고리가 자기 룰을 들고 있으므로 매칭 시점에 `_flatten_rules()`로 매처별 dict/list로 변환한다:
+- 매처 우선순위는 기존과 동일: filename → filename_pattern → extension → path
+- 같은 키가 여러 카테고리에 등장하면 **첫 카테고리가 채택**(setdefault)
+- `filename_patterns`/`paths`는 list 순서대로 평가 — 카테고리 순서 보존
+
+### 18-5. fallback_category 정책
+
+- LLM이 카테고리 외의 이름 반환 → `make_fallback_result(file, "알 수 없는 카테고리", fallback)` (LOW + needs-review)
+- LLM 응답 파싱 실패 → 배치 전체 fallback (LOW + needs-review)
+- `_retry_with_more_context` 후에도 LOW → fallback + needs-review
+- API 호출 실패 (재시도 초과) → 배치 전체 fallback
+
+`fallback_category`는 검증에서 필수 키로 강제되며 `categories[].name` 중 하나여야 한다.
+
+### 18-6. 자동 색 팔레트
+
+`color`를 명시 안 한 카테고리는 HSL 균등 분포(채도 55%, 명도 55%)로 자동 부여:
+```python
+def _auto_color(idx: int, total: int) -> str:
+    hue = idx / total
+    r, g, b = colorsys.hls_to_rgb(hue, 0.55, 0.55)
+    return "#{:02x}{:02x}{:02x}".format(int(r*255), int(g*255), int(b*255))
+```
+같은 config면 항상 같은 색이 나온다(결정적).
+
+### 18-7. 옛 형식 감지
+
+`_detect_legacy_format(raw)`는 다음 시그니처를 보면 옛 형식으로 판정:
+- `categories`가 dict (신: list)
+- `rules`가 글로벌 dict로 `extension`/`filename`/`path`/`source_extensions` 보유
+
+감지 시 친절한 에러 메시지 + exit(1):
+```
+오류: 옛 YAML 형식이 감지되었습니다. 카테고리·룰·프롬프트가 신 형식으로 이전되었습니다.
+  감지: categories가 dict 형태입니다 (신 형식: 리스트).
+  해결: `python main.py --init-config`로 기본 설정 파일을 생성한 뒤
+        categories 리스트와 prompts 섹션을 자기 도메인에 맞게 편집하세요.
+```
+
+### 18-8. JSON 출력 변경
+
+```json
+{
+  "summary": {"Source": {"count": 5, "percentage": 12.5}, ...},
+  "category_order": ["Source", "Vendor", ...],   // config 순서, 클라이언트 렌더 안정성
+  "category_colors": {"Source": "#4a90e2", "MyCustom": "#auto"},
+  "files": [
+    {"category": "Source", ...}                  // 카테고리는 문자열
+  ]
+}
+```
+
+기존 sample-output JSON 스키마와의 차이는 `category_order`/`category_colors` 추가뿐이고, 파일 항목의 `category`는 항상 문자열이라 호환 유지.
+
+### 18-9. 회귀 검증
+
+기존 9개 카테고리 default config로 sample-project 분류 시 결과가 리팩터링 이전과 **정확히 동일**해야 한다 (기준 회귀):
+```
+Source 13 / Vendor 2 / Build 8 / Config 11 / Infra 12 /
+Test 4 / Asset 7 / Doc 7 / Others 9
+```
+sample-project는 73 파일, --skip-llm 모드. 신 형식의 자동 팔레트, fallback_category, 카테고리 우선 매칭이 모두 적용된 상태에서 동일.
+
+또한 한글 카테고리 이름(`백엔드`, `프론트엔드`, `INFRA`, `기타`)으로 sample-project 재실행 시 4개 사용자 정의 카테고리에 정상 분류됨을 수동 검증.
