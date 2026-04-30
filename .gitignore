@@ -4,8 +4,9 @@
 # 분류기 출력 디렉토리 (plan.md §14)
 classification-output/
 
-# 데모용 임시 산출물 (실제 분류 결과 + 데모 설정)
+# 데모용 임시 산출물 (실제 분류 결과 + 데모 설정 + 회귀 검증용 샘플 프로젝트)
 sample-output/
+sample-project/
 demo-config.yaml
 
 # 환경변수 (API 키 포함 가능)
