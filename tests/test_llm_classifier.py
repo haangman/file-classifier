@@ -230,6 +230,25 @@ class TestFormatCategoriesBlock:
         assert "src/a.py" in block
         assert "docs/x.py" in block
 
+    def test_multiline_description_is_indented(self):
+        """multi-line description의 이어지는 줄은 2-space로 들여써서 bullet 안에 머문다."""
+        cats = [
+            CategoryDefinition(
+                spec=CategorySpec(
+                    name="Source",
+                    description="첫 줄.\n둘째 줄.\n셋째 줄.",
+                    color="#000",
+                ),
+                rules=CategoryRules(),
+            ),
+        ]
+        block = _format_categories_block(cats)
+        # 첫 줄은 bullet 라인에 붙어 있다
+        assert "- **Source**: 첫 줄." in block
+        # 이어지는 줄은 2-space 들여쓰기로 시작
+        assert "\n  둘째 줄." in block
+        assert "\n  셋째 줄." in block
+
 
 class TestRenderClassifySystem:
     def test_default_template_synthesizes_safe_default(self):

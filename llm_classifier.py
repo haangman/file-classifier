@@ -276,11 +276,16 @@ def _format_categories_block(categories: list[CategoryDefinition]) -> str:
     """LLM이 읽기 좋은 카테고리 정의 블록.
 
     이름·설명·예시·counter_examples를 포함. system_prompt의 {{categories_block}}에 삽입.
+    multi-line description은 이어지는 줄을 두 칸 들여써서 마크다운 bullet 안에 안정적으로 머물게 한다.
     """
     lines = ["## 카테고리"]
     for c in categories:
         spec = c.spec
-        lines.append(f"- **{spec.name}**: {spec.description}")
+        desc_lines = spec.description.rstrip("\n").split("\n")
+        first = desc_lines[0] if desc_lines else ""
+        lines.append(f"- **{spec.name}**: {first}")
+        for cont in desc_lines[1:]:
+            lines.append(f"  {cont}" if cont else "")
         if spec.examples:
             samples = ", ".join(spec.examples[:5])
             lines.append(f"  - 예시: {samples}")
