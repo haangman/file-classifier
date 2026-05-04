@@ -664,3 +664,71 @@ class TestGenerateReport:
         logger.handlers.clear()
         generate_report([], "/proj", cfg, None, progress, logger)
         assert (tmp_path / "deep" / "nested" / "out" / "r.json").exists()
+
+
+class TestSVGCharts:
+    """대시보드의 SVG 도넛/막대 차트 (외부 의존성 없음)."""
+
+    def test_donut_svg_present_when_files_exist(self, tmp_path):
+        cfg = _make_app_config(tmp_path)
+        results = [
+            _r("src/a.py", "Source", Confidence.HIGH,
+               ClassificationMethod.RULE_EXTENSION),
+            _r("src/b.py", "Source", Confidence.HIGH,
+               ClassificationMethod.RULE_EXTENSION),
+            _r("docs/x.md", "Doc", Confidence.HIGH,
+               ClassificationMethod.RULE_FILENAME),
+        ]
+        data = _build_json(results, "/proj", cfg, None)
+        html_out = _build_html(data)
+        # 도넛 SVG 존재
+        assert "class='donut'" in html_out
+        assert "viewBox='0 0 160 160'" in html_out
+        # 카테고리 데이터 속성으로 라벨링
+        assert "data-cat='Source'" in html_out
+        assert "data-cat='Doc'" in html_out
+        # 중심 텍스트(총 파일 수)
+        assert "class='donut-num'" in html_out
+        assert ">3</text>" in html_out
+
+    def test_donut_omitted_when_no_files(self, tmp_path):
+        cfg = _make_app_config(tmp_path)
+        data = _build_json([], "/proj", cfg, None)
+        html_out = _build_html(data)
+        # 빈 데이터셋: 도넛 SVG 없음 (chart-row는 비어있어도 무방)
+        assert "class='donut'" not in html_out
+
+    def test_method_chart_present_when_methods_exist(self, tmp_path):
+        cfg = _make_app_config(tmp_path)
+        results = [
+            _r("a.py", "Source", Confidence.HIGH,
+               ClassificationMethod.RULE_EXTENSION),
+            _r("b.md", "Doc", Confidence.HIGH,
+               ClassificationMethod.RULE_FILENAME),
+        ]
+        data = _build_json(results, "/proj", cfg, None)
+        html_out = _build_html(data)
+        assert "class='method-chart'" in html_out
+        assert "<rect" in html_out
+
+    def test_donut_full_circle_for_single_category(self, tmp_path):
+        """단일 카테고리(100%)일 때 full-circle 처리되어 path 대신 circle 사용."""
+        cfg = _make_app_config(tmp_path)
+        results = [
+            _r("a.py", "Source", Confidence.HIGH,
+               ClassificationMethod.RULE_EXTENSION),
+        ]
+        data = _build_json(results, "/proj", cfg, None)
+        html_out = _build_html(data)
+        # 도넛이 그려지고 단일 색 (Source)으로 채워진다
+        assert "class='donut'" in html_out
+        assert "data-cat='Source'" in html_out
+
+    def test_chart_css_defined(self, tmp_path):
+        cfg = _make_app_config(tmp_path)
+        data = _build_json([], "/proj", cfg, None)
+        html_out = _build_html(data)
+        # CSS 룰 정의
+        assert ".donut" in html_out
+        assert ".donut-num" in html_out
+        assert ".method-chart" in html_out

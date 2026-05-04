@@ -5,6 +5,7 @@ from __future__ import annotations
 import html
 import json
 import logging
+import math
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
@@ -257,6 +258,101 @@ def _render_chips(data: dict) -> str:
 
 # ─── 대시보드 (전체 통계, 토글 영향 없음) ─────────────
 
+def _build_donut_svg(summary: dict, order: list[str], colors: dict,
+                     total: int) -> str:
+    """순수 SVG 도넛 차트. 외부 의존성 없음."""
+    if total <= 0:
+        return ""
+    radius = 60
+    inner = 36
+    cx, cy = 80, 80
+
+    segments: list[str] = []
+    angle = -math.pi / 2  # 12시 방향에서 시작
+    for name in order:
+        info = summary.get(name)
+        if not info or info.get("count", 0) <= 0:
+            continue
+        count = info["count"]
+        sweep = (count / total) * 2 * math.pi
+        # 단일 카테고리가 100%일 때(전원) full-circle 처리
+        if abs(sweep - 2 * math.pi) < 1e-6:
+            color = colors.get(name, "#888888")
+            segments.append(
+                f"<circle cx='{cx}' cy='{cy}' r='{radius}' fill='{color}'"
+                f" data-cat='{html.escape(name)}'"
+                f" aria-label='{html.escape(name)}: {count}'/>"
+                f"<circle cx='{cx}' cy='{cy}' r='{inner}' fill='var(--panel,#fff)'/>"
+            )
+            angle += sweep
+            continue
+        large_arc = 1 if sweep > math.pi else 0
+        x1 = cx + radius * math.cos(angle)
+        y1 = cy + radius * math.sin(angle)
+        end = angle + sweep
+        x2 = cx + radius * math.cos(end)
+        y2 = cy + radius * math.sin(end)
+        ix2 = cx + inner * math.cos(end)
+        iy2 = cy + inner * math.sin(end)
+        ix1 = cx + inner * math.cos(angle)
+        iy1 = cy + inner * math.sin(angle)
+        color = colors.get(name, "#888888")
+        path = (
+            f"M{x1:.2f},{y1:.2f} "
+            f"A{radius},{radius} 0 {large_arc} 1 {x2:.2f},{y2:.2f} "
+            f"L{ix2:.2f},{iy2:.2f} "
+            f"A{inner},{inner} 0 {large_arc} 0 {ix1:.2f},{iy1:.2f} "
+            f"Z"
+        )
+        segments.append(
+            f"<path d='{path}' fill='{color}'"
+            f" data-cat='{html.escape(name)}'"
+            f" aria-label='{html.escape(name)}: {count}'/>"
+        )
+        angle = end
+
+    inner_text = (
+        f"<text x='{cx}' y='{cy - 4}' class='donut-num'"
+        f" text-anchor='middle' dominant-baseline='middle'>{total}</text>"
+        f"<text x='{cx}' y='{cy + 14}' class='donut-lbl'"
+        f" text-anchor='middle' dominant-baseline='middle'>files</text>"
+    )
+    return (
+        f"<svg viewBox='0 0 160 160' class='donut'"
+        f" role='img' aria-label='카테고리 분포 도넛 차트'>"
+        f"{''.join(segments)}{inner_text}"
+        f"</svg>"
+    )
+
+
+def _build_method_chart_svg(method_counts: dict[str, int]) -> str:
+    """가로 막대 차트 — 메서드별 분포."""
+    items = [(m, c) for m, c in method_counts.items() if c > 0]
+    if not items:
+        return ""
+    max_count = max(c for _, c in items)
+    bar_max_w = 160
+    row_h = 22
+    total_h = row_h * len(items) + 12
+
+    rows: list[str] = []
+    for i, (method, count) in enumerate(items):
+        y = 8 + i * row_h
+        w = int(count / max_count * bar_max_w) if max_count else 0
+        rows.append(
+            f"<rect x='0' y='{y}' width='{w}' height='{row_h - 6}'"
+            f" fill='#6366f1' rx='2' aria-label='{html.escape(method)}: {count}'/>"
+            f"<text x='{w + 6}' y='{y + (row_h - 6) / 2}'"
+            f" class='method-label' dominant-baseline='middle'>{count}</text>"
+        )
+    return (
+        f"<svg viewBox='0 0 240 {total_h}' class='method-chart'"
+        f" role='img' aria-label='분류 방법 막대 차트'>"
+        f"{''.join(rows)}"
+        f"</svg>"
+    )
+
+
 def _render_dashboard(data: dict) -> str:
     total = data.get("total_files", 0)
     summary = data.get("summary", {})
@@ -281,12 +377,16 @@ def _render_dashboard(data: dict) -> str:
             f"</tr>"
         )
 
+    donut = _build_donut_svg(summary, order, colors, total)
+
     # 분류 방법 분포
+    method_counts = data.get("classification_methods", {})
     method_rows: list[str] = []
-    for method, count in data.get("classification_methods", {}).items():
+    for method, count in method_counts.items():
         method_rows.append(
             f"<tr><td><code>{html.escape(method)}</code></td><td>{count}</td></tr>"
         )
+    method_chart = _build_method_chart_svg(method_counts)
 
     # Confidence 분포
     conf_rows: list[str] = []
@@ -300,6 +400,7 @@ def _render_dashboard(data: dict) -> str:
         f"<div class='dashboard-grid'>"
         f"  <section class='card'>"
         f"    <h2>카테고리별 요약 ({total}개)</h2>"
+        f"    <div class='chart-row'>{donut}</div>"
         f"    <table>"
         f"      <thead><tr><th>카테고리</th><th>파일 수</th><th>비율</th><th>막대</th></tr></thead>"
         f"      <tbody>{''.join(bar_rows)}</tbody>"
@@ -307,6 +408,7 @@ def _render_dashboard(data: dict) -> str:
         f"  </section>"
         f"  <section class='card'>"
         f"    <h2>분류 방법 분포</h2>"
+        f"    <div class='chart-row'>{method_chart}</div>"
         f"    <table>"
         f"      <thead><tr><th>메서드</th><th>파일 수</th></tr></thead>"
         f"      <tbody>{''.join(method_rows)}</tbody>"
@@ -616,6 +718,32 @@ th { background: var(--hover); font-weight: 600; }
 .conf-high { color: #15803d; font-weight: 600; }
 .conf-medium { color: #c2410c; font-weight: 600; }
 .conf-low { color: #b91c1c; font-weight: 600; }
+
+/* SVG 차트 (도넛 + 메서드 막대) */
+.chart-row {
+  display: flex; justify-content: center; margin: 0.25em 0 0.75em;
+}
+.donut { width: 160px; height: 160px; flex-shrink: 0; }
+.donut path, .donut circle[data-cat] {
+  transition: opacity 0.15s, transform 0.15s;
+  transform-origin: 80px 80px;
+}
+.donut path:hover, .donut circle[data-cat]:hover {
+  opacity: 0.85; transform: scale(1.03);
+}
+.donut-num {
+  font-size: 22px; font-weight: 700; fill: #1f2937;
+  font-family: -apple-system, "Segoe UI", system-ui, sans-serif;
+}
+.donut-lbl {
+  font-size: 10px; fill: #6b7280;
+  font-family: -apple-system, "Segoe UI", system-ui, sans-serif;
+}
+.method-chart { width: 100%; height: auto; max-width: 240px; }
+.method-label {
+  font-size: 10px; fill: #374151;
+  font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+}
 
 /* Explorer (트리 + splitter + 상세) */
 .explorer {
