@@ -12,7 +12,7 @@ from models import (
     Confidence,
     FileMetadata,
 )
-from progress import ProgressDisplay, _display_width
+from progress import ProgressDisplay, _color_supported, _display_width
 
 
 def _make_result(cat: str, method: ClassificationMethod,
@@ -175,6 +175,82 @@ class TestProgressDisplay:
         assert progress._bar(5, 0) == "░" * 20  # 0 나누기 방어
 
 
+class TestANSIColor:
+    """ANSI 컬러 헬퍼와 활성/비활성 정책."""
+
+    def test_disabled_in_stringio_default(self, buf):
+        # StringIO는 isatty() False → 컬러 비활성
+        p = ProgressDisplay(verbose=False, stream=buf)
+        assert p._color_enabled is False
+        assert p._color("hello", "red") == "hello"
+
+    def test_force_enable_via_init_param(self, buf):
+        p = ProgressDisplay(verbose=False, stream=buf, color=True)
+        out = p._color("hello", "red")
+        assert out.startswith("\033[31m")
+        assert out.endswith("\033[0m")
+        assert "hello" in out
+
+    def test_force_disable_via_init_param(self, buf):
+        p = ProgressDisplay(verbose=False, stream=buf, color=False)
+        assert p._color("hi", "green") == "hi"
+
+    def test_unknown_color_passes_through(self, buf):
+        p = ProgressDisplay(verbose=False, stream=buf, color=True)
+        assert p._color("x", "magenta-puce") == "x"
+
+    def test_no_color_env_disables(self, buf, monkeypatch):
+        monkeypatch.setenv("NO_COLOR", "1")
+        # tty인 척하는 fake stream
+        class FakeTTY:
+            def isatty(self): return True
+            def write(self, *a, **k): pass
+            def flush(self): pass
+        assert _color_supported(FakeTTY()) is False
+
+    def test_tty_without_no_color_enables(self, buf, monkeypatch):
+        monkeypatch.delenv("NO_COLOR", raising=False)
+        class FakeTTY:
+            def isatty(self): return True
+        assert _color_supported(FakeTTY()) is True
+
+    def test_complete_collecting_colored_when_enabled(self, buf):
+        p = ProgressDisplay(verbose=False, stream=buf, color=True)
+        p.start()
+        p.complete_collecting(total=5, text_count=3, binary_count=2)
+        out = buf.getvalue()
+        assert "\033[32m" in out  # green
+        assert "\033[0m" in out
+        assert "5 files collected" in out
+
+    def test_complete_collecting_plain_when_disabled(self, buf):
+        p = ProgressDisplay(verbose=False, stream=buf, color=False)
+        p.start()
+        p.complete_collecting(total=5, text_count=3, binary_count=2)
+        out = buf.getvalue()
+        assert "\033[" not in out
+        assert "5 files collected" in out
+
+    def test_api_failure_red_when_enabled(self, buf):
+        p = ProgressDisplay(verbose=False, stream=buf, color=True)
+        p.show_api_failure(3, file_count=10)
+        out = buf.getvalue()
+        assert "\033[31m" in out  # red
+        assert "Batch 3 failed" in out
+
+    def test_api_retry_yellow_when_enabled(self, buf):
+        p = ProgressDisplay(verbose=False, stream=buf, color=True)
+        p.show_api_retry(2, attempt=1, max_retries=3, wait=1.5, error="timeout")
+        out = buf.getvalue()
+        assert "\033[33m" in out  # yellow
+
+    def test_git_warning_yellow_when_enabled(self, buf):
+        p = ProgressDisplay(verbose=False, stream=buf, color=True)
+        p.show_git_warning("repo not clean")
+        out = buf.getvalue()
+        assert "\033[33m" in out
+
+
 class TestUpdateCollectingThrottle:
     """매 파일 호출에도 stdout flush는 제한되어야 한다."""
 
@@ -303,6 +379,7 @@ class TestSummaryCJKAlignment:
     """한글 카테고리 라벨이 막대그래프를 한 컬럼에 정렬시키는지 확인."""
 
     def _summary_lines(self, buf):
+        # 막대(█/░)를 포함하는 데이터 라인만 추출
         return [
             line for line in buf.getvalue().splitlines()
             if "█" in line or "░" in line

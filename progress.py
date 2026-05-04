@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 import time
 import unicodedata
@@ -21,10 +22,34 @@ def _display_width(s: str) -> int:
     return width
 
 
+_ANSI_CODES = {
+    "red": "\033[31m",
+    "green": "\033[32m",
+    "yellow": "\033[33m",
+    "cyan": "\033[36m",
+    "bold": "\033[1m",
+    "reset": "\033[0m",
+}
+
+
+def _color_supported(stream) -> bool:
+    """NO_COLOR 환경변수 / 비-tty 시 비활성. tty면 활성."""
+    if os.environ.get("NO_COLOR"):
+        return False
+    isatty = getattr(stream, "isatty", None)
+    if callable(isatty):
+        try:
+            return bool(isatty())
+        except Exception:
+            return False
+    return False
+
+
 class ProgressDisplay:
     """stdout에 실시간 진행 상황 표시."""
 
-    def __init__(self, verbose: bool = False, stream=None):
+    def __init__(self, verbose: bool = False, stream=None,
+                 color: Optional[bool] = None):
         self.verbose = verbose
         self._start_time: Optional[float] = None
         self._stream = stream if stream is not None else sys.stdout
@@ -32,6 +57,9 @@ class ProgressDisplay:
         self._llm_processed_files: int = 0
         self._collecting_last_update_ts: float = 0.0
         self._collecting_last_update_count: int = 0
+        self._color_enabled = (
+            color if color is not None else _color_supported(self._stream)
+        )
 
     # ─── 내부 유틸 ───
     def _write(self, text: str, end: str = "\n") -> None:
@@ -46,6 +74,14 @@ class ProgressDisplay:
             return f"{delta:.1f}s"
         minutes, seconds = divmod(int(delta), 60)
         return f"{minutes}m {seconds}s"
+
+    def _color(self, text: str, color: str) -> str:
+        if not self._color_enabled:
+            return text
+        code = _ANSI_CODES.get(color)
+        if not code:
+            return text
+        return f"{code}{text}{_ANSI_CODES['reset']}"
 
     def _format_seconds(self, sec: float) -> str:
         if sec < 1:
@@ -95,10 +131,11 @@ class ProgressDisplay:
     def complete_collecting(self, total: int, text_count: int, binary_count: int) -> None:
         # 줄 끝 개행 + 요약
         self._stream.write("\r" + " " * 60 + "\r")
-        self._write(
+        self._write(self._color(
             f"✅ {total} files collected ({text_count} text, {binary_count} binary) "
-            f"[{self._elapsed()}]"
-        )
+            f"[{self._elapsed()}]",
+            "green",
+        ))
 
     # ─── Git 분석 ───
     def start_git_analysis(self, repo_count: int, file_count: int) -> None:
@@ -111,19 +148,23 @@ class ProgressDisplay:
     def complete_git_analysis(self, matched: int, untracked: int,
                               warnings: int, elapsed: Optional[float] = None) -> None:
         elapsed_text = f"{elapsed:.1f}s" if elapsed is not None else self._elapsed()
-        self._write(
+        self._write(self._color(
             f"✅ Git analysis: {matched} matched, {untracked} untracked, "
-            f"{warnings} warning(s) [{elapsed_text}]"
-        )
+            f"{warnings} warning(s) [{elapsed_text}]",
+            "green",
+        ))
 
     def show_git_warning(self, message: str) -> None:
-        self._write(f"⚠️  {message}")
+        self._write(self._color(f"⚠️  {message}", "yellow"))
 
     # ─── 룰 분류 ───
     def complete_rules(self, high_count: int, medium_count: int,
                        unmatched_count: int, total: int) -> None:
         matched = high_count + medium_count
-        self._write(f"✅ Rule-based: {matched} / {total} classified [{self._elapsed()}]")
+        self._write(self._color(
+            f"✅ Rule-based: {matched} / {total} classified [{self._elapsed()}]",
+            "green",
+        ))
         self._write(f"   High confidence:   {high_count} (filename/extension)")
         self._write(f"   Medium confidence: {medium_count} (path-based, LLM verification needed)")
         self._write(f"   Unmatched:         {unmatched_count} (LLM classification needed)")
@@ -133,10 +174,11 @@ class ProgressDisplay:
         self._write(f"🔍 Verifying {count} path-based classifications with LLM...")
 
     def complete_verification(self, confirmed: int, reclassified: int) -> None:
-        self._write(
+        self._write(self._color(
             f"✅ Verification: {confirmed} confirmed, {reclassified} reclassified "
-            f"[{self._elapsed()}]"
-        )
+            f"[{self._elapsed()}]",
+            "green",
+        ))
 
     # ─── LLM 분류 ───
     def start_llm(self, provider: str, model: str,
@@ -191,24 +233,32 @@ class ProgressDisplay:
         self._write(f"🔄 Retrying {count} low-confidence files...")
 
     def complete_retry(self, reclassified: int, still_low: int) -> None:
-        self._write(f"✅ Retry: {reclassified} reclassified, {still_low} still need review")
+        self._write(self._color(
+            f"✅ Retry: {reclassified} reclassified, {still_low} still need review",
+            "green",
+        ))
 
     def complete_llm(self, total: int, high: int, medium: int, low: int,
                      elapsed: float) -> None:
-        self._write(
-            f"✅ LLM complete: {total} files [H:{high} M:{medium} L:{low}] ({elapsed:.1f}s)"
-        )
+        self._write(self._color(
+            f"✅ LLM complete: {total} files [H:{high} M:{medium} L:{low}] ({elapsed:.1f}s)",
+            "green",
+        ))
 
     # ─── API 에러 ───
     def show_api_retry(self, batch_num: int, attempt: int,
                        max_retries: int, wait: float, error: str) -> None:
-        self._write(
+        self._write(self._color(
             f"⚠️  Batch {batch_num} API error: {error}. "
-            f"Retry {attempt}/{max_retries} in {wait:.1f}s..."
-        )
+            f"Retry {attempt}/{max_retries} in {wait:.1f}s...",
+            "yellow",
+        ))
 
     def show_api_failure(self, batch_num: int, file_count: int) -> None:
-        self._write(f"❌ Batch {batch_num} failed. {file_count} files → Others (needs-review)")
+        self._write(self._color(
+            f"❌ Batch {batch_num} failed. {file_count} files → Others (needs-review)",
+            "red",
+        ))
 
     # ─── 레포트 ───
     def show_report(self, json_path: str, html_path: str, log_path: str) -> None:
