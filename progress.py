@@ -30,6 +30,8 @@ class ProgressDisplay:
         self._stream = stream if stream is not None else sys.stdout
         self._llm_start_time: Optional[float] = None
         self._llm_processed_files: int = 0
+        self._collecting_last_update_ts: float = 0.0
+        self._collecting_last_update_count: int = 0
 
     # ─── 내부 유틸 ───
     def _write(self, text: str, end: str = "\n") -> None:
@@ -71,9 +73,24 @@ class ProgressDisplay:
         self._write(bar)
 
     # ─── 수집 ───
+    # 매 파일마다 호출되어도 stdout flush는 100개 또는 50ms 단위로만 발생.
+    _COLLECTING_COUNT_STEP = 100
+    _COLLECTING_TIME_STEP = 0.05
+
     def update_collecting(self, current_count: int) -> None:
-        self._stream.write(f"\r⏳ Scanning... {current_count} files found")
-        self._stream.flush()
+        now = time.monotonic()
+        first_call = self._collecting_last_update_ts == 0.0
+        count_delta = current_count - self._collecting_last_update_count
+        time_delta = now - self._collecting_last_update_ts
+        if (
+            first_call
+            or count_delta >= self._COLLECTING_COUNT_STEP
+            or time_delta >= self._COLLECTING_TIME_STEP
+        ):
+            self._stream.write(f"\r⏳ Scanning... {current_count} files found")
+            self._stream.flush()
+            self._collecting_last_update_ts = now
+            self._collecting_last_update_count = current_count
 
     def complete_collecting(self, total: int, text_count: int, binary_count: int) -> None:
         # 줄 끝 개행 + 요약

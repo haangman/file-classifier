@@ -175,6 +175,52 @@ class TestProgressDisplay:
         assert progress._bar(5, 0) == "░" * 20  # 0 나누기 방어
 
 
+class TestUpdateCollectingThrottle:
+    """매 파일 호출에도 stdout flush는 제한되어야 한다."""
+
+    def test_first_call_always_writes(self, buf):
+        p = ProgressDisplay(verbose=False, stream=buf)
+        p.update_collecting(1)
+        assert "Scanning... 1 files found" in buf.getvalue()
+
+    def test_rapid_consecutive_calls_throttled(self, buf):
+        p = ProgressDisplay(verbose=False, stream=buf)
+        # 50ms 미만, 100개 미만 변동
+        p.update_collecting(1)
+        p.update_collecting(2)
+        p.update_collecting(3)
+        p.update_collecting(50)
+        # 첫 호출(1)만 출력. 이후 99개 미만, 50ms 이내 → 무시
+        out = buf.getvalue()
+        assert out.count("Scanning...") == 1
+        assert "1 files found" in out
+
+    def test_count_step_triggers_update(self, buf):
+        p = ProgressDisplay(verbose=False, stream=buf)
+        p.update_collecting(1)
+        p.update_collecting(101)  # +100 → 트리거
+        out = buf.getvalue()
+        assert out.count("Scanning...") == 2
+        assert "101 files found" in out
+
+    def test_time_step_triggers_update(self, buf):
+        p = ProgressDisplay(verbose=False, stream=buf)
+        p.update_collecting(1)
+        # 50ms 이상 경과한 것처럼 강제
+        p._collecting_last_update_ts -= 0.1
+        p.update_collecting(2)
+        out = buf.getvalue()
+        assert out.count("Scanning...") == 2
+
+    def test_many_calls_dont_explode_output(self, buf):
+        p = ProgressDisplay(verbose=False, stream=buf)
+        for i in range(1, 1001):
+            p.update_collecting(i)
+        # 1000번 호출했지만 출력은 ~10번 (100개 단위)
+        out_count = buf.getvalue().count("Scanning...")
+        assert out_count <= 12, f"throttle 미작동: {out_count}회 출력"
+
+
 class TestLLMProgressBarETA:
     """LLM 진행 바의 ETA·처리량 표시."""
 
