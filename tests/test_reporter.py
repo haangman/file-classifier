@@ -732,3 +732,65 @@ class TestSVGCharts:
         assert ".donut" in html_out
         assert ".donut-num" in html_out
         assert ".method-chart" in html_out
+
+
+class TestTreeSearch:
+    """트리 검색 박스 (U6) — DOM 요소·CSS·JS 함수 존재 확인."""
+
+    def test_search_input_present(self, tmp_path):
+        cfg = _make_app_config(tmp_path)
+        data = _build_json([], "/proj", cfg, None)
+        html_out = _build_html(data)
+        assert 'id="tree-search"' in html_out
+        assert 'type="search"' in html_out
+        assert 'aria-label="트리 검색"' in html_out
+
+    def test_search_clear_button_present(self, tmp_path):
+        cfg = _make_app_config(tmp_path)
+        data = _build_json([], "/proj", cfg, None)
+        html_out = _build_html(data)
+        assert 'id="tree-search-clear"' in html_out
+
+    def test_search_css_defined(self, tmp_path):
+        cfg = _make_app_config(tmp_path)
+        data = _build_json([], "/proj", cfg, None)
+        html_out = _build_html(data)
+        assert ".tree-search" in html_out
+        assert ".tree-row.search-hidden" in html_out
+        assert ".tree-row.search-hit" in html_out
+
+    def test_search_js_function_defined(self, tmp_path):
+        cfg = _make_app_config(tmp_path)
+        data = _build_json([], "/proj", cfg, None)
+        html_out = _build_html(data)
+        # JS 셋업 호출 + localStorage 저장
+        assert "setupTreeSearch" in html_out
+        assert "classifier:tree-search" in html_out
+
+
+class TestCsvExport:
+    """CSV 내보내기 버튼 (U7) — DOM 요소·CSS·JS 함수."""
+
+    def test_csv_button_present(self, tmp_path):
+        cfg = _make_app_config(tmp_path)
+        data = _build_json([], "/proj", cfg, None)
+        html_out = _build_html(data)
+        assert 'id="export-csv"' in html_out
+        assert "CSV 내보내기" in html_out
+
+    def test_csv_button_css_defined(self, tmp_path):
+        cfg = _make_app_config(tmp_path)
+        data = _build_json([], "/proj", cfg, None)
+        html_out = _build_html(data)
+        assert ".action-btn" in html_out
+        assert ".report-actions" in html_out
+
+    def test_csv_export_js_function_defined(self, tmp_path):
+        cfg = _make_app_config(tmp_path)
+        data = _build_json([], "/proj", cfg, None)
+        html_out = _build_html(data)
+        assert "setupCsvExport" in html_out
+        # CSV 컬럼 헤더가 JS에 들어 있어야 한다
+        assert "'path'" in html_out
+        assert "'category'" in html_out
+        assert "classification_report.csv" in html_out

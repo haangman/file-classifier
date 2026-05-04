@@ -719,6 +719,21 @@ th { background: var(--hover); font-weight: 600; }
 .conf-medium { color: #c2410c; font-weight: 600; }
 .conf-low { color: #b91c1c; font-weight: 600; }
 
+/* 헤더 액션 버튼 */
+.report-actions {
+  max-width: 1400px; margin: 0 auto 0.75em;
+  display: flex; justify-content: flex-end; gap: 6px;
+}
+.action-btn {
+  padding: 6px 12px; font-size: 0.88em;
+  border: 1px solid var(--border); border-radius: 5px;
+  background: var(--panel); color: #1f2937;
+  cursor: pointer; font-weight: 500;
+  transition: background 0.1s, border-color 0.1s;
+}
+.action-btn:hover { background: var(--hover); border-color: var(--accent); }
+.action-btn:active { background: var(--border); }
+
 /* SVG 차트 (도넛 + 메서드 막대) */
 .chart-row {
   display: flex; justify-content: center; margin: 0.25em 0 0.75em;
@@ -774,6 +789,35 @@ th { background: var(--hover); font-weight: 600; }
   border-radius: 0 8px 8px 0; padding: 1em; min-height: 400px;
   overflow: auto; max-height: 80vh;
 }
+
+/* 트리 검색 */
+.tree-search-row {
+  display: flex; gap: 4px; margin-bottom: 8px; align-items: center;
+}
+.tree-search {
+  flex: 1 1 auto; min-width: 0;
+  padding: 5px 10px; font-size: 0.88em;
+  border: 1px solid var(--border); border-radius: 4px;
+  background: #fff; color: #1f2937;
+}
+.tree-search:focus {
+  outline: none; border-color: var(--accent);
+  box-shadow: 0 0 0 2px rgba(99, 102, 241, 0.15);
+}
+.tree-search-clear {
+  flex: 0 0 auto;
+  width: 26px; height: 26px;
+  border: 1px solid var(--border); border-radius: 4px;
+  background: var(--hover); color: var(--muted);
+  cursor: pointer; font-size: 1.1em; line-height: 1;
+  padding: 0;
+  visibility: hidden;
+}
+.tree-search-row.has-query .tree-search-clear { visibility: visible; }
+.tree-search-clear:hover { color: #1f2937; background: var(--border); }
+.tree-row.search-hidden { display: none !important; }
+.tree-row.search-hit { background: #fef3c7; }
+.tree-row.search-hit .tree-name { font-weight: 600; }
 
 /* 트리 노드 */
 .tree-node { padding-left: 16px; }
@@ -1585,6 +1629,118 @@ _JS = r"""
     });
   }
 
+  // 트리 검색: 입력 시 매칭 노드만 표시. 디렉토리 매칭이면 자식 펼침.
+  function setupTreeSearch() {
+    const input = document.getElementById('tree-search');
+    const clearBtn = document.getElementById('tree-search-clear');
+    const row = input ? input.closest('.tree-search-row') : null;
+    const treeRootEl2 = document.getElementById('tree-root');
+    if (!input || !treeRootEl2) return;
+
+    const SEARCH_KEY = 'classifier:tree-search';
+    const saved = localStorage.getItem(SEARCH_KEY) || '';
+    if (saved) input.value = saved;
+
+    function applyFilter() {
+      const q = input.value.trim().toLowerCase();
+      if (row) row.classList.toggle('has-query', q.length > 0);
+      localStorage.setItem(SEARCH_KEY, q);
+
+      const rows = treeRootEl2.querySelectorAll('.tree-row');
+      if (!q) {
+        rows.forEach(r => {
+          r.classList.remove('search-hidden', 'search-hit');
+        });
+        return;
+      }
+
+      // 1차 매칭 표시
+      const matched = new Set();
+      rows.forEach(r => {
+        const nameEl = r.querySelector('.tree-name');
+        const text = (nameEl ? nameEl.textContent : '').toLowerCase();
+        if (text.includes(q)) {
+          matched.add(r);
+          r.classList.add('search-hit');
+        } else {
+          r.classList.remove('search-hit');
+        }
+      });
+
+      // 2차: 매칭된 노드의 모든 조상 노드도 표시 (트리 가시성 보존)
+      const visible = new Set(matched);
+      matched.forEach(node => {
+        let parent = node.parentElement;
+        while (parent && parent !== treeRootEl2) {
+          if (parent.classList && parent.classList.contains('tree-node')) {
+            const headerRow = parent.querySelector(':scope > .tree-row');
+            if (headerRow) visible.add(headerRow);
+          }
+          parent = parent.parentElement;
+        }
+      });
+
+      // 3차: 디렉토리가 매칭되면 그 하위 전부 보이게
+      matched.forEach(node => {
+        const wrapper = node.parentElement;  // .tree-node
+        if (wrapper) {
+          wrapper.querySelectorAll('.tree-row').forEach(r => visible.add(r));
+        }
+      });
+
+      rows.forEach(r => {
+        if (visible.has(r)) r.classList.remove('search-hidden');
+        else r.classList.add('search-hidden');
+      });
+    }
+
+    input.addEventListener('input', applyFilter);
+    if (clearBtn) {
+      clearBtn.addEventListener('click', () => {
+        input.value = '';
+        applyFilter();
+        input.focus();
+      });
+    }
+    if (saved) applyFilter();
+  }
+
+  // CSV 내보내기 — 임베디드 JSON을 클라이언트에서 CSV로 변환 후 다운로드.
+  function setupCsvExport() {
+    const btn = document.getElementById('export-csv');
+    if (!btn) return;
+    btn.addEventListener('click', () => {
+      const header = ['path', 'category', 'confidence', 'method', 'reason', 'tags'];
+      const rows = [header];
+      for (const f of data.files || []) {
+        rows.push([
+          f.path || '',
+          f.category || '',
+          f.confidence || '',
+          f.method || '',
+          String(f.reason || '').replace(/[\r\n]+/g, ' '),
+          Array.isArray(f.tags) ? f.tags.join('|') : '',
+        ]);
+      }
+      function quote(s) {
+        const v = String(s);
+        if (/[",\r\n]/.test(v)) return '"' + v.replace(/"/g, '""') + '"';
+        return v;
+      }
+      const csv = rows.map(row => row.map(quote).join(',')).join('\r\n');
+      // BOM 포함 (Excel 한글 호환)
+      const blob = new Blob(['﻿' + csv], {type: 'text/csv;charset=utf-8;'});
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'classification_report.csv';
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+    });
+  }
+
   // 부트스트랩
   recomputeAllPartitions();
   const treeRoot = buildTree(data.files || []);
@@ -1598,6 +1754,8 @@ _JS = r"""
   setupTreeDelegation();
   setupSplitter();
   renderTree();
+  setupTreeSearch();
+  setupCsvExport();
 })();
 """
 
@@ -1613,6 +1771,13 @@ _HTML_TEMPLATE = """<!DOCTYPE html>
 <header>
 __HEADER_META__
 </header>
+
+<div class="report-actions">
+  <button type="button" id="export-csv" class="action-btn"
+          aria-label="현재 분류 결과를 CSV로 내보내기">
+    📥 CSV 내보내기
+  </button>
+</div>
 
 <section class="category-chips" aria-label="카테고리 토글">
   <span class="axis-label">분류 카테고리:</span>
@@ -1630,6 +1795,13 @@ __VERIFICATION__
 <main class="explorer">
   <aside class="tree-panel" id="tree-panel" aria-label="폴더 트리">
     <h2>폴더 트리</h2>
+    <div class="tree-search-row">
+      <input type="search" id="tree-search" class="tree-search"
+             placeholder="🔍 파일/폴더 검색..."
+             aria-label="트리 검색" autocomplete="off">
+      <button type="button" id="tree-search-clear" class="tree-search-clear"
+              aria-label="검색어 지우기" title="지우기">×</button>
+    </div>
     <div id="tree-root"></div>
   </aside>
   <div id="splitter" class="splitter" role="separator"
