@@ -9,7 +9,14 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-from main import build_parser, ensure_utf8_streams, init_config_file, main, run
+from main import (
+    build_parser,
+    ensure_utf8_streams,
+    init_config_file,
+    main,
+    run,
+    run_interactive_wizard,
+)
 
 
 # ─────────────────────────────────────────────────────────
@@ -74,6 +81,103 @@ class TestInitConfig:
         content = dest.read_text(encoding="utf-8")
         assert "llm:" in content
         assert "categories:" in content
+
+
+class TestInteractiveWizard:
+    """--init-config --interactive 마법사."""
+
+    def _wizard_with_inputs(self, tmp_path, inputs: list[str]):
+        import io
+        dest = init_config_file(tmp_path)
+        out = io.StringIO()
+        it = iter(inputs)
+        run_interactive_wizard(dest, input_fn=lambda: next(it), output=out)
+        return dest, out.getvalue()
+
+    def test_applies_provider_change(self, tmp_path):
+        # provider=ollama, model 빈, batch_size 빈
+        dest, _ = self._wizard_with_inputs(tmp_path, ["ollama", "", ""])
+        text = dest.read_text(encoding="utf-8")
+        assert 'provider: "ollama"' in text
+        # 기존 anthropic은 provider 라인에서 사라졌어야 함 (다른 곳 anthropic 키는 여전히 있음)
+        # 첫 provider: 라인만 변경
+        first_provider = next(
+            line for line in text.splitlines() if line.lstrip().startswith("provider:")
+        )
+        assert "ollama" in first_provider
+
+    def test_default_provider_when_blank(self, tmp_path):
+        dest, _ = self._wizard_with_inputs(tmp_path, ["", "", ""])
+        text = dest.read_text(encoding="utf-8")
+        assert 'provider: "anthropic"' in text
+
+    def test_invalid_provider_reprompts(self, tmp_path):
+        dest, output = self._wizard_with_inputs(
+            tmp_path, ["bogus", "openai", "", ""],
+        )
+        text = dest.read_text(encoding="utf-8")
+        assert 'provider: "openai"' in text
+        assert "알 수 없는 프로바이더" in output
+
+    def test_applies_model_override(self, tmp_path):
+        dest, _ = self._wizard_with_inputs(
+            tmp_path, ["anthropic", "claude-haiku-4-5", ""],
+        )
+        text = dest.read_text(encoding="utf-8")
+        # 첫 model: 라인이 변경되었는지 — model: null 이었던 항목이 우선 치환
+        first_model = next(
+            line for line in text.splitlines() if line.lstrip().startswith("model:")
+        )
+        assert "claude-haiku-4-5" in first_model
+
+    def test_applies_batch_size(self, tmp_path):
+        dest, _ = self._wizard_with_inputs(
+            tmp_path, ["anthropic", "", "50"],
+        )
+        text = dest.read_text(encoding="utf-8")
+        first_bs = next(
+            line for line in text.splitlines() if line.lstrip().startswith("batch_size:")
+        )
+        assert "50" in first_bs
+
+    def test_invalid_batch_size_reprompts(self, tmp_path):
+        dest, output = self._wizard_with_inputs(
+            tmp_path, ["anthropic", "", "abc", "-1", "30"],
+        )
+        text = dest.read_text(encoding="utf-8")
+        first_bs = next(
+            line for line in text.splitlines() if line.lstrip().startswith("batch_size:")
+        )
+        assert "30" in first_bs
+        assert "숫자가 아닙니다" in output
+        assert "양의 정수" in output
+
+    def test_main_init_config_interactive_flag(self, tmp_path, monkeypatch):
+        """--init-config --interactive: 마법사가 호출되어야 한다."""
+        called = {"yes": False}
+
+        def fake_wizard(dest, input_fn=None, output=None):
+            called["yes"] = True
+
+        monkeypatch.setattr("main.run_interactive_wizard", fake_wizard)
+        monkeypatch.chdir(tmp_path)
+        code = main(["--init-config", "--interactive"])
+        assert code == 0
+        assert called["yes"] is True
+
+    def test_main_init_config_without_interactive_skips_wizard(
+        self, tmp_path, monkeypatch,
+    ):
+        called = {"yes": False}
+
+        def fake_wizard(dest, input_fn=None, output=None):
+            called["yes"] = True
+
+        monkeypatch.setattr("main.run_interactive_wizard", fake_wizard)
+        monkeypatch.chdir(tmp_path)
+        code = main(["--init-config"])
+        assert code == 0
+        assert called["yes"] is False
 
 
 # ─────────────────────────────────────────────────────────

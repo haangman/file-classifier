@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import re
 import shutil
 import sys
 from pathlib import Path
-from typing import Optional
+from typing import IO, Optional
 
 
 def ensure_utf8_streams() -> None:
@@ -64,6 +65,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--verbose", action="store_true", help="상세 모드")
     parser.add_argument("--init-config", action="store_true",
                         help="기본 설정 파일 생성 후 종료")
+    parser.add_argument("--interactive", action="store_true",
+                        help="--init-config과 함께 사용 시 프로바이더·모델·batch_size 등을 "
+                             "대화형으로 묻고 적용")
     return parser
 
 
@@ -95,11 +99,91 @@ def init_config_file(target_dir: Path) -> Path:
     return dest
 
 
+_VALID_PROVIDERS = ("anthropic", "openai", "gemini", "ollama", "claude_cli")
+
+
+def _ask(prompt: str, default: Optional[str] = None,
+         input_fn=input, output: IO[str] = sys.stdout) -> str:
+    """기본값을 표시하고 입력을 받는다. 빈 입력은 기본값."""
+    label = f"{prompt} [{default}]: " if default is not None else f"{prompt}: "
+    output.write(label)
+    output.flush()
+    raw = input_fn()
+    raw = (raw or "").strip()
+    return raw if raw else (default or "")
+
+
+def run_interactive_wizard(dest: Path, input_fn=input,
+                           output: IO[str] = sys.stdout) -> None:
+    """대화형으로 provider/model/batch_size를 묻고 dest YAML에 적용한다.
+
+    YAML을 텍스트로 직접 치환해 주석·키 순서를 보존한다.
+    """
+    output.write("\n📝 설정 마법사 — 핵심 항목을 묻고 file-classifier.yaml에 적용합니다.\n")
+    output.write("   (Enter 키만 눌러 기본값 유지)\n\n")
+    output.flush()
+
+    # 프로바이더
+    while True:
+        provider = _ask(
+            f"LLM 프로바이더 ({' / '.join(_VALID_PROVIDERS)})",
+            default="anthropic", input_fn=input_fn, output=output,
+        ).lower()
+        if provider in _VALID_PROVIDERS:
+            break
+        output.write(f"   알 수 없는 프로바이더: '{provider}'.\n")
+        output.flush()
+
+    # 모델
+    model = _ask("모델명 (빈값=프로바이더 기본)", default="",
+                 input_fn=input_fn, output=output)
+
+    # batch_size
+    while True:
+        bs_raw = _ask("배치 크기 (정수, 빈값=기본)", default="",
+                      input_fn=input_fn, output=output)
+        if not bs_raw:
+            batch_size: Optional[int] = None
+            break
+        try:
+            batch_size = int(bs_raw)
+            if batch_size > 0:
+                break
+            output.write("   양의 정수를 입력해 주세요.\n")
+        except ValueError:
+            output.write("   숫자가 아닙니다.\n")
+        output.flush()
+
+    text = dest.read_text(encoding="utf-8")
+    text = re.sub(
+        r'^(\s*provider:\s*)"[^"]*"',
+        rf'\1"{provider}"',
+        text, count=1, flags=re.MULTILINE,
+    )
+    if model:
+        text = re.sub(
+            r'^(\s*model:\s*)(?:null|"[^"]*")',
+            rf'\1"{model}"',
+            text, count=1, flags=re.MULTILINE,
+        )
+    if batch_size is not None:
+        text = re.sub(
+            r'^(\s*batch_size:\s*)(?:null|\d+)',
+            rf'\g<1>{batch_size}',
+            text, count=1, flags=re.MULTILINE,
+        )
+    dest.write_text(text, encoding="utf-8")
+    output.write(f"\n✅ 설정이 적용되었습니다: {dest}\n")
+    output.flush()
+
+
 def run(args: argparse.Namespace) -> int:
     """종료 코드 반환."""
     if args.init_config:
         dest = init_config_file(Path.cwd())
         print(f"✅ 설정 파일을 생성했습니다: {dest}")
+        if args.interactive:
+            run_interactive_wizard(dest)
         return 0
 
     if not args.project_root:
