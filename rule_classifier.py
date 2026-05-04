@@ -81,7 +81,9 @@ def classify_by_rules(
             continue
 
         # d. 경로 → MEDIUM (exclude_extensions 적용)
-        match = _classify_by_path(f, flat["paths"], logger)
+        match = _classify_by_path(
+            f, flat["paths_indexed"], flat["paths_fallback"], logger,
+        )
         if match is not None:
             cat_name, reason = match
             result = ClassificationResult(
@@ -118,16 +120,23 @@ def _flatten_rules(categories: list[CategoryDefinition]) -> dict:
     같은 키(예: 같은 filename)가 여러 카테고리에 등장하면 **첫 카테고리 우선**.
     filename_patterns/paths는 list 순서대로 평가되며 카테고리 순서를 보존.
 
+    Path 룰은 첫 디렉토리 토큰 기반 인덱스(`paths_indexed`)와 fallback 리스트
+    (`paths_fallback`)로 분리한다. 매칭 시 파일 경로 토큰 lookup으로 후보를 좁혀
+    선형 순회 비용을 줄인다 (전체 순서는 등록 순으로 복원).
+
     반환:
       filenames: dict[filename, category_name]
       extensions: dict[extension, category_name]
       filename_patterns: list[(re.Pattern, category_name)]
-      paths: list[(PathRule, category_name)]
+      paths_indexed: dict[token, list[(idx, PathRule, category_name)]]
+      paths_fallback: list[(idx, PathRule, category_name)]
     """
     filenames: dict[str, str] = {}
     extensions: dict[str, str] = {}
     filename_patterns: list[tuple[re.Pattern, str]] = []
-    paths: list[tuple[PathRule, str]] = []
+    paths_indexed: dict[str, list[tuple[int, PathRule, str]]] = {}
+    paths_fallback: list[tuple[int, PathRule, str]] = []
+    rule_idx = 0
 
     for c in categories:
         for fname in c.rules.filenames:
@@ -137,13 +146,21 @@ def _flatten_rules(categories: list[CategoryDefinition]) -> dict:
         for regex in c.rules.filename_patterns:
             filename_patterns.append((regex, c.spec.name))
         for p in c.rules.paths:
-            paths.append((p, c.spec.name))
+            entry = (rule_idx, p, c.spec.name)
+            first_token = p.pattern.split("/", 1)[0] if "/" in p.pattern else ""
+            if first_token:
+                paths_indexed.setdefault(first_token, []).append(entry)
+            else:
+                # 슬래시 없는 패턴(`test_` 등) — 모든 파일에서 검사
+                paths_fallback.append(entry)
+            rule_idx += 1
 
     return {
         "filenames": filenames,
         "extensions": extensions,
         "filename_patterns": filename_patterns,
-        "paths": paths,
+        "paths_indexed": paths_indexed,
+        "paths_fallback": paths_fallback,
     }
 
 
@@ -180,19 +197,40 @@ def _classify_by_extension(
 
 def _classify_by_path(
     file: FileMetadata,
-    path_rules: list[tuple[PathRule, str]],
+    paths_indexed: dict[str, list[tuple[int, PathRule, str]]],
+    paths_fallback: list[tuple[int, PathRule, str]],
     logger: logging.Logger,
 ) -> Optional[tuple[str, str]]:
-    """경로 룰을 순서대로 적용. exclude_extensions에 해당하면 해당 룰 건너뜀.
+    """경로 룰을 등록 순서대로 적용. exclude_extensions에 해당하면 해당 룰 건너뜀.
 
     매칭은 **디렉토리 경계**에서만 일어난다. path 앞에 `/`를 붙인 뒤 패턴 앞에도
     `/`를 붙여 부분 문자열 매칭을 하므로, 경계 없이 단어가 이어지는 경우(예:
     `vendor/`가 `mavendor/x.js`에 매칭)는 더 이상 매칭되지 않는다.
+
+    인덱스 lookup으로 후보 룰을 좁힌 뒤 등록 순으로 정렬해 평가한다.
     """
     search_path = file.path.replace("\\", "/")
     bounded = "/" + search_path
 
-    for rule, cat in path_rules:
+    # 파일 경로의 모든 디렉토리/파일 토큰을 인덱스 키로 사용
+    candidates: list[tuple[int, PathRule, str]] = []
+    if paths_indexed:
+        seen_tokens: set[str] = set()
+        for token in search_path.split("/"):
+            if token and token not in seen_tokens:
+                seen_tokens.add(token)
+                bucket = paths_indexed.get(token)
+                if bucket:
+                    candidates.extend(bucket)
+    if paths_fallback:
+        candidates.extend(paths_fallback)
+
+    if not candidates:
+        return None
+
+    candidates.sort(key=lambda e: e[0])
+
+    for _, rule, cat in candidates:
         needle = "/" + rule.pattern
         if needle in bounded:
             if rule.exclude_extensions and file.extension in rule.exclude_extensions:

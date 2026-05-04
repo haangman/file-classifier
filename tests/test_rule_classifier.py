@@ -22,7 +22,7 @@ from models import (
     FileMetadata,
 )
 from progress import ProgressDisplay
-from rule_classifier import classify_by_rules
+from rule_classifier import _flatten_rules, classify_by_rules
 
 
 def _fm(path: str, ext: str | None = None, preview: list[str] | None = None,
@@ -334,6 +334,79 @@ class TestPathBoundaryMatching:
 
 
 # ─── 신 기능: 카테고리 우선순위 ─────────────────────────────────
+
+class TestPathRuleIndexing:
+    """슬래시 패턴은 첫 토큰 인덱스, 슬래시 없는 패턴은 fallback."""
+
+    def test_slash_pattern_goes_to_indexed_bucket(self):
+        cats = _make_categories(paths=[
+            ("src/", "Source", None),
+            (".github/workflows/", "Infra", None),
+        ])
+        flat = _flatten_rules(cats)
+        assert "src" in flat["paths_indexed"]
+        assert ".github" in flat["paths_indexed"]
+        assert flat["paths_fallback"] == []
+
+    def test_no_slash_pattern_goes_to_fallback(self):
+        cats = _make_categories(paths=[("test_", "Test", None)])
+        flat = _flatten_rules(cats)
+        assert flat["paths_indexed"] == {}
+        assert len(flat["paths_fallback"]) == 1
+        assert flat["paths_fallback"][0][1].pattern == "test_"
+
+    def test_mixed_indexed_and_fallback_preserve_registration_order(self):
+        cats = _make_categories(paths=[
+            ("vendor/", "Vendor", None),     # idx=0, indexed: "vendor"
+            ("test_", "Test", None),         # idx=1, fallback
+            ("src/", "Source", None),        # idx=2, indexed: "src"
+        ])
+        flat = _flatten_rules(cats)
+        assert flat["paths_indexed"]["vendor"][0][0] == 0
+        assert flat["paths_indexed"]["src"][0][0] == 2
+        assert flat["paths_fallback"][0][0] == 1
+
+    def test_two_rules_same_first_token_grouped(self):
+        cats = _make_categories(paths=[
+            ("src/lib/", "Source", None),
+            ("src/tests/", "Test", None),
+        ])
+        flat = _flatten_rules(cats)
+        assert len(flat["paths_indexed"]["src"]) == 2
+
+    def test_indexing_preserves_classification_outcome_complex(self):
+        """인덱싱 후에도 룰 우선순위(등록 순)가 유지되는지: 같은 파일이 두 룰에 매칭"""
+        # vendor/ 와 src/ 가 모두 매칭되는 파일은 첫 룰(Vendor) 우선
+        cats = [
+            CategoryDefinition(
+                spec=CategorySpec(name="Vendor", description="", color="#000"),
+                rules=CategoryRules(paths=[PathRule(pattern="vendor/")]),
+            ),
+            CategoryDefinition(
+                spec=CategorySpec(name="Source", description="", color="#111"),
+                rules=CategoryRules(paths=[PathRule(pattern="src/")]),
+            ),
+        ]
+        # 두 토큰을 모두 가진 파일 — 등록 순으로 Vendor가 우선
+        files = [_fm("src/vendor/lib.unknown", ext=".unknown")]
+        prog, logger = _progress_and_logger()
+        high, medium, un = classify_by_rules(files, cats, _empty_meta(), prog, logger)
+        assert len(medium) == 1
+        assert medium[0].category == "Vendor"
+
+    def test_unrelated_file_skips_indexed_rules(self):
+        """파일 토큰이 인덱스에 없으면 해당 룰은 평가되지 않음 (fallback만)."""
+        cats = _make_categories(paths=[
+            ("vendor/", "Vendor", None),    # indexed
+            ("test_", "Test", None),        # fallback
+        ])
+        # docs/test_helper.py — vendor 토큰 없음, test_ fallback에서 매칭
+        files = [_fm("docs/test_helper.py", ext=".py")]
+        prog, logger = _progress_and_logger()
+        high, medium, un = classify_by_rules(files, cats, _empty_meta(), prog, logger)
+        assert len(medium) == 1
+        assert medium[0].category == "Test"
+
 
 class TestCategoryPriority:
     def test_first_category_wins_when_same_filename(self):
