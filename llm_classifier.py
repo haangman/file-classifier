@@ -201,13 +201,20 @@ def classify_by_llm(
     valid_names = {c.spec.name for c in config.categories}
     system_prompt = _render_classify_system(config.prompts, config.categories)
 
+    # context_examples는 분류 진행 중 변하지 않으므로 한 번만 포맷해 재사용
+    context_examples_str = (
+        _format_context_examples(
+            classified_context, [], config.prompt.context_examples_per_category,
+        ) if classified_context else ""
+    )
+
     results: list[ClassificationResult] = []
     start_time = time.monotonic()
     for batch_idx in range(total_batches):
         start = batch_idx * batch_size
         batch = unclassified[start : start + batch_size]
-        user_prompt = _render_classify_user(
-            batch, classified_context, config.prompts, config.prompt,
+        user_prompt = _render_classify_user_for_batch(
+            batch, context_examples_str, config.prompts, config.prompt,
         )
 
         t0 = time.monotonic()
@@ -389,30 +396,47 @@ def _format_context_examples(
     return "\n".join(lines) + "\n"
 
 
+def _render_classify_user_for_batch(
+    batch: list[FileMetadata],
+    context_examples_str: str,
+    prompts: PromptTemplates,
+    prompt_cfg: PromptConfig,
+) -> str:
+    """미리 포맷된 context_examples 문자열을 받아 user prompt를 생성한다.
+
+    `classify_by_llm`은 배치 루프 진입 전에 context_examples_str을 한 번만 만들어
+    모든 배치에서 재사용한다 (정렬·포맷 비용을 N→1로 감소).
+    """
+    file_list = _format_file_list(batch, prompt_cfg.preview_lines)
+    template = prompts.classify_user
+    if not template.strip():
+        if context_examples_str:
+            return f"{context_examples_str}\n## 분류 대상\n{file_list}"
+        return f"## 분류 대상\n{file_list}"
+    return _apply_template(template, {
+        "file_list": file_list,
+        "context_examples": context_examples_str,
+    })
+
+
 def _render_classify_user(
     batch: list[FileMetadata],
     classified_context: Optional[list[ClassificationResult]],
     prompts: PromptTemplates,
     prompt_cfg: PromptConfig,
 ) -> str:
-    file_list = _format_file_list(batch, prompt_cfg.preview_lines)
-    context_examples = _format_context_examples(
-        classified_context, [], prompt_cfg.context_examples_per_category,
-    ) if classified_context else ""
-    # categories는 정렬용으로만 필요 — 빈 리스트로 호출 시 등장 순.
-    # context는 호출 측에서 이미 high+verified만 넘겨줄 때 보통 충분.
+    """단발성 렌더 — context를 그때그때 포맷한다 (재시도 경로/테스트용).
 
-    template = prompts.classify_user
-    if not template.strip():
-        # 디폴트
-        if context_examples:
-            return f"{context_examples}\n## 분류 대상\n{file_list}"
-        return f"## 분류 대상\n{file_list}"
-    rendered = _apply_template(template, {
-        "file_list": file_list,
-        "context_examples": context_examples,
-    })
-    return rendered
+    배치 루프 안에서는 `_render_classify_user_for_batch`를 사용해 중복 포맷을 피한다.
+    """
+    context_examples_str = (
+        _format_context_examples(
+            classified_context, [], prompt_cfg.context_examples_per_category,
+        ) if classified_context else ""
+    )
+    return _render_classify_user_for_batch(
+        batch, context_examples_str, prompts, prompt_cfg,
+    )
 
 
 def _render_verify_prompts(

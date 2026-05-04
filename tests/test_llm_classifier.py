@@ -27,6 +27,7 @@ from config_loader import (
     PromptTemplates,
     RuleMeta,
 )
+import llm_classifier
 from llm_classifier import (
     _CLASSIFY_RESPONSE_FORMAT,
     _VERIFY_RESPONSE_FORMAT,
@@ -36,6 +37,7 @@ from llm_classifier import (
     _parse_verification_response,
     _render_classify_system,
     _render_classify_user,
+    _render_classify_user_for_batch,
     _render_verify_prompts,
     classify_by_llm,
     make_fallback_result,
@@ -611,3 +613,92 @@ class TestMakeFallbackResult:
     def test_custom_fallback(self):
         r = make_fallback_result(_fm("x.py"), "boom", "기타")
         assert r.category == "기타"
+
+
+# ─────────────────────────────────────────────────────────
+# context_examples 캐싱 (1회 렌더링 회귀 방지)
+# ─────────────────────────────────────────────────────────
+
+class TestContextExamplesCachedAcrossBatches:
+    def test_format_context_examples_called_once_for_multiple_batches(
+        self, progress, logger, monkeypatch,
+    ):
+        """배치가 N개여도 _format_context_examples는 1번만 호출되어야 한다."""
+        call_count = {"n": 0}
+        original = llm_classifier._format_context_examples
+
+        def counting(*args, **kwargs):
+            call_count["n"] += 1
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(llm_classifier, "_format_context_examples", counting)
+
+        config = _make_app_config(batch_size=2)
+        files = [_fm(f"f{i}.unknown", ext=".unknown") for i in range(5)]
+        context = [_make_result(f"src/{i}.py", cat="Source") for i in range(3)]
+
+        # 3 배치 분량의 응답 (모두 high → retry 없음)
+        responses = []
+        for batch_files in (files[0:2], files[2:4], files[4:5]):
+            responses.append(json.dumps([
+                {"path": f.path, "category": "Source",
+                 "confidence": "high", "reason": "x"}
+                for f in batch_files
+            ]))
+        provider = FakeProvider(responses)
+
+        classify_by_llm(provider, files, config, context, progress, logger)
+
+        # 3 배치이지만 context는 1번만 포맷
+        assert call_count["n"] == 1
+
+    def test_all_batches_receive_same_context_block(
+        self, progress, logger,
+    ):
+        """모든 메인 분류 배치 user_prompt에 동일한 context_examples 블록 포함."""
+        config = _make_app_config(batch_size=2)
+        files = [_fm(f"f{i}.unknown", ext=".unknown") for i in range(4)]
+        context = [
+            _make_result("src/a.py", cat="Source"),
+            _make_result("docs/b.md", cat="Doc"),
+        ]
+
+        responses = []
+        for batch_files in (files[0:2], files[2:4]):
+            responses.append(json.dumps([
+                {"path": f.path, "category": "Source",
+                 "confidence": "high", "reason": "x"}
+                for f in batch_files
+            ]))
+        provider = FakeProvider(responses)
+
+        classify_by_llm(provider, files, config, context, progress, logger)
+
+        # 두 배치 모두 user_prompt에 동일 context 블록 포함
+        # (low가 없으므로 retry 호출은 없고 calls는 정확히 2개)
+        assert len(provider.calls) == 2
+        marker = "프로젝트 구조 맥락"
+        for _sys_p, user_p in provider.calls:
+            assert marker in user_p
+            assert "src/a.py" in user_p
+            assert "docs/b.md" in user_p
+
+    def test_render_classify_user_for_batch_with_empty_context(self):
+        """빈 context_examples_str일 때 깔끔한 user prompt 생성."""
+        prompts = PromptTemplates("", "", "", "")
+        cfg = PromptConfig(preview_lines=5, retry_preview_lines=10,
+                           context_examples_per_category=2)
+        batch = [_fm("x.py", preview=["import os"])]
+        out = _render_classify_user_for_batch(batch, "", prompts, cfg)
+        assert "## 분류 대상" in out
+        assert "프로젝트 구조 맥락" not in out
+
+    def test_render_classify_user_for_batch_with_context(self):
+        prompts = PromptTemplates("", "", "", "")
+        cfg = PromptConfig(preview_lines=5, retry_preview_lines=10,
+                           context_examples_per_category=2)
+        batch = [_fm("x.py")]
+        ctx = "## 프로젝트 구조 맥락 (기존 분류 예시)\n- Source: a.py\n"
+        out = _render_classify_user_for_batch(batch, ctx, prompts, cfg)
+        assert out.startswith("## 프로젝트 구조 맥락")
+        assert "## 분류 대상" in out
