@@ -12,7 +12,7 @@ from models import (
     Confidence,
     FileMetadata,
 )
-from progress import ProgressDisplay
+from progress import ProgressDisplay, _display_width
 
 
 def _make_result(cat: str, method: ClassificationMethod,
@@ -173,3 +173,107 @@ class TestProgressDisplay:
         # 반올림 → 100/100 는 width 전체
         assert progress._bar(100, 100, width=20) == "█" * 20
         assert progress._bar(5, 0) == "░" * 20  # 0 나누기 방어
+
+
+class TestDisplayWidth:
+    """CJK 글자 폭 계산 — 한글/한자/일본어는 2칸, 영문/숫자는 1칸."""
+
+    def test_ascii_one_per_char(self):
+        assert _display_width("Source") == 6
+        assert _display_width("") == 0
+
+    def test_korean_two_per_char(self):
+        assert _display_width("보안") == 4
+        assert _display_width("기타") == 4
+
+    def test_mixed(self):
+        # "Source" (6) + "(보안)" → ( =1, 보안 =4, ) =1 → 12
+        assert _display_width("Source(보안)") == 12
+
+    def test_fullwidth_punctuation(self):
+        # 전각 괄호 등도 2칸
+        assert _display_width("（）") == 4
+
+
+class TestSummaryCJKAlignment:
+    """한글 카테고리 라벨이 막대그래프를 한 컬럼에 정렬시키는지 확인."""
+
+    def _summary_lines(self, buf):
+        return [
+            line for line in buf.getvalue().splitlines()
+            if "█" in line or "░" in line
+        ]
+
+    def _bar_display_column(self, line: str) -> int | None:
+        """첫 막대 문자가 등장하는 **표시 폭** 위치를 반환."""
+        col = 0
+        for ch in line:
+            if ch in ("█", "░"):
+                return col
+            col += _display_width(ch)
+        return None
+
+    def test_korean_categories_align_bars(self, buf):
+        progress = ProgressDisplay(verbose=False, stream=buf)
+        progress.start()
+        results = [
+            _make_result("보안", ClassificationMethod.LLM_BATCH),
+            _make_result("성능", ClassificationMethod.LLM_BATCH),
+            _make_result("Source", ClassificationMethod.RULE_FILENAME),
+            _make_result("DocumentRoot", ClassificationMethod.RULE_PATH),
+        ]
+        progress.show_summary(
+            results=results, provider_info=None,
+            config_path="", verification_stats=None,
+            category_order=["보안", "성능", "Source", "DocumentRoot"],
+        )
+
+        lines = self._summary_lines(buf)
+        positions = [self._bar_display_column(line) for line in lines]
+        assert len(positions) >= 4
+        assert all(p is not None for p in positions)
+        assert len(set(positions)) == 1, (
+            f"막대 표시 폭 위치 불일치: {positions}\n라인:\n" + "\n".join(lines)
+        )
+
+    def test_mixed_width_summary_uses_display_width(self, buf):
+        """한글-only 카테고리 집합에서도 정렬이 깨지지 않는다."""
+        progress = ProgressDisplay(verbose=False, stream=buf)
+        progress.start()
+        results = [
+            _make_result("소스", ClassificationMethod.RULE_FILENAME),
+            _make_result("벤더", ClassificationMethod.RULE_FILENAME),
+            _make_result("기타", ClassificationMethod.LLM_BATCH),
+        ]
+        progress.show_summary(
+            results=results, provider_info=None,
+            config_path="", verification_stats=None,
+            category_order=["소스", "벤더", "기타"],
+        )
+        lines = [
+            line for line in buf.getvalue().splitlines()
+            if "█" in line or "░" in line
+        ]
+        positions = [self._bar_display_column(line) for line in lines]
+        assert len(set(positions)) == 1, f"불일치: {positions}"
+
+    def test_ascii_categories_unchanged(self, buf):
+        """기존 영문 카테고리도 정렬이 유지된다 (회귀 방지)."""
+        progress = ProgressDisplay(verbose=False, stream=buf)
+        progress.start()
+        results = [
+            _make_result("Source", ClassificationMethod.RULE_FILENAME),
+            _make_result("Vendor", ClassificationMethod.RULE_FILENAME),
+            _make_result("Build", ClassificationMethod.LLM_BATCH),
+        ]
+        progress.show_summary(
+            results=results, provider_info=None,
+            config_path="", verification_stats=None,
+            category_order=["Source", "Vendor", "Build"],
+        )
+        lines = [
+            line for line in buf.getvalue().splitlines()
+            if "█" in line or "░" in line
+        ]
+        positions = [self._bar_display_column(line) for line in lines]
+        assert len(set(positions)) == 1

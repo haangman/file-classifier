@@ -4,9 +4,21 @@ from __future__ import annotations
 
 import sys
 import time
+import unicodedata
 from typing import Optional
 
 from models import ClassificationMethod, ClassificationResult
+
+
+def _display_width(s: str) -> int:
+    """터미널 표시 폭. CJK Wide/Fullwidth 글자는 2칸으로 카운트."""
+    width = 0
+    for ch in s:
+        if unicodedata.east_asian_width(ch) in ("W", "F"):
+            width += 2
+        else:
+            width += 1
+    return width
 
 
 class ProgressDisplay:
@@ -187,14 +199,15 @@ class ProgressDisplay:
         else:
             ordered = list(by_cat.keys())
 
-        # 카테고리 라벨 폭 계산 (가장 긴 이름 + 1)
-        label_w = max((len(n) for n in ordered), default=8) + 1
+        # 카테고리 라벨 폭 계산 — 한글(W/F) 글자는 2칸으로 셈
+        label_w = max((_display_width(n) for n in ordered), default=8) + 1
 
         for name in ordered:
             count = by_cat.get(name, 0)
             pct = 0.0 if total == 0 else count / total * 100
+            pad = " " * max(0, label_w - _display_width(name))
             self._write(
-                f" {name:<{label_w}}{self._bar(count, total)} {count:>4}  {pct:>5.1f}%"
+                f" {name}{pad}{self._bar(count, total)} {count:>4}  {pct:>5.1f}%"
             )
 
         self._write("─" * 34)
