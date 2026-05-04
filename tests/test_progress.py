@@ -175,6 +175,64 @@ class TestProgressDisplay:
         assert progress._bar(5, 0) == "░" * 20  # 0 나누기 방어
 
 
+class TestLLMProgressBarETA:
+    """LLM 진행 바의 ETA·처리량 표시."""
+
+    def test_first_batch_no_eta(self, buf):
+        # 진행 바를 처음 호출할 때(통계 부족) ETA 미표시
+        p = ProgressDisplay(verbose=False, stream=buf)
+        p.start()
+        p.start_llm("anthropic", "claude-test", total_files=100, total_batches=10)
+        p.update_llm_progress_bar(0, 10)
+        out = buf.getvalue()
+        assert "ETA" not in out
+        assert "f/s" not in out
+
+    def test_eta_shown_mid_progress(self, buf):
+        p = ProgressDisplay(verbose=False, stream=buf)
+        p.start()
+        p.start_llm("anthropic", "claude-test", total_files=100, total_batches=10)
+        # 1초 전에 시작한 것처럼 강제, 30개 파일 처리
+        p._llm_start_time = p._llm_start_time - 5.0  # 5초 경과로 강제
+        p._llm_processed_files = 30
+        p.update_llm_progress_bar(3, 10)
+        out = buf.getvalue()
+        assert "ETA" in out
+        assert "f/s" in out
+        # 30 files / 5s = 6.0 f/s
+        assert "6.0 f/s" in out
+
+    def test_eta_hidden_on_last_batch(self, buf):
+        p = ProgressDisplay(verbose=False, stream=buf)
+        p.start()
+        p.start_llm("anthropic", "claude-test", total_files=100, total_batches=10)
+        p._llm_start_time = p._llm_start_time - 5.0
+        p._llm_processed_files = 100
+        p.update_llm_progress_bar(10, 10)  # 마지막
+        out = buf.getvalue()
+        assert "100%" in out
+        assert "ETA" not in out
+
+    def test_update_llm_batch_accumulates_processed_files(self, buf):
+        p = ProgressDisplay(verbose=False, stream=buf)
+        p.start()
+        p.start_llm("anthropic", "claude-test", total_files=100, total_batches=10)
+        p.update_llm_batch(1, 10, 30, 1.5, 20, 8, 2)
+        p.update_llm_batch(2, 10, 25, 1.2, 18, 5, 2)
+        assert p._llm_processed_files == 55
+
+
+class TestFormatSeconds:
+    def test_under_one_second(self, progress):
+        assert progress._format_seconds(0.5) == "<1s"
+
+    def test_seconds(self, progress):
+        assert progress._format_seconds(45.0) == "45s"
+
+    def test_minutes_seconds(self, progress):
+        assert progress._format_seconds(125.0) == "2m 5s"
+
+
 class TestDisplayWidth:
     """CJK 글자 폭 계산 — 한글/한자/일본어는 2칸, 영문/숫자는 1칸."""
 

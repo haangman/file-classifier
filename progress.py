@@ -28,6 +28,8 @@ class ProgressDisplay:
         self.verbose = verbose
         self._start_time: Optional[float] = None
         self._stream = stream if stream is not None else sys.stdout
+        self._llm_start_time: Optional[float] = None
+        self._llm_processed_files: int = 0
 
     # ─── 내부 유틸 ───
     def _write(self, text: str, end: str = "\n") -> None:
@@ -41,6 +43,14 @@ class ProgressDisplay:
         if delta < 60:
             return f"{delta:.1f}s"
         minutes, seconds = divmod(int(delta), 60)
+        return f"{minutes}m {seconds}s"
+
+    def _format_seconds(self, sec: float) -> str:
+        if sec < 1:
+            return "<1s"
+        if sec < 60:
+            return f"{sec:.0f}s"
+        minutes, seconds = divmod(int(sec), 60)
         return f"{minutes}m {seconds}s"
 
     def _bar(self, value: int, total: int, width: int = 20) -> str:
@@ -116,6 +126,8 @@ class ProgressDisplay:
                   total_files: int, total_batches: int) -> None:
         self._write(f"▶ LLM classification ({provider} / {model})")
         self._write(f"  {total_files} files in {total_batches} batches")
+        self._llm_start_time = time.monotonic()
+        self._llm_processed_files = 0
 
     def update_llm_batch(self, batch_num: int, total_batches: int,
                          files_in_batch: int, batch_time: float,
@@ -128,11 +140,32 @@ class ProgressDisplay:
         if self.verbose:
             line += f"  [H:{high} M:{medium} L:{low}]"
         self._write(line)
+        self._llm_processed_files += files_in_batch
 
     def update_llm_progress_bar(self, batch_num: int, total_batches: int) -> None:
         pct = 0 if total_batches == 0 else int(batch_num / total_batches * 100)
         bar = self._bar(batch_num, total_batches, width=32)
-        self._stream.write(f"\r{bar} {pct:>3}% ({batch_num}/{total_batches} batches)")
+
+        # ETA · 처리량 — 첫 배치 후부터 표시, 마지막 배치는 의미 없으므로 생략
+        extra = ""
+        if (
+            self._llm_start_time is not None
+            and 0 < batch_num < total_batches
+            and self._llm_processed_files > 0
+        ):
+            elapsed = time.monotonic() - self._llm_start_time
+            if elapsed > 0:
+                rate = self._llm_processed_files / elapsed
+                avg_batch_time = elapsed / batch_num
+                eta_sec = (total_batches - batch_num) * avg_batch_time
+                extra = (
+                    f" · ETA {self._format_seconds(eta_sec)}"
+                    f" · {rate:.1f} f/s"
+                )
+
+        self._stream.write(
+            f"\r{bar} {pct:>3}% ({batch_num}/{total_batches} batches){extra}"
+        )
         self._stream.flush()
         if batch_num == total_batches:
             self._write("")  # 줄바꿈
